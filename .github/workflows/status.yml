@@ -1,0 +1,81 @@
+# Статус подъёмников Амирсоя для snowbro.uz – без пересборки сайта.
+#
+# 1. Режим работы на сегодня – из канала курорта t.me/amirsoy_resort (текст постов и ежедневная
+#    карточка-картинка через OCR).
+# 2. Ходят ли кабины гондолы Prima – по камере на верхней станции: после закрытия они ещё какое-то
+#    время спускают людей (28.11 ходили до 18:02 при закрытии в 17:30).
+#
+# Результат – data/status.json прямо на хостинге (FTPS, аккаунт status@snowbro.uz видит только
+# папку public_html/data). Сайт перечитывает его раз в 5 минут. Заливаем, только когда что-то
+# поменялось или пока кабины едут (сайту нужна свежая отметка времени).
+name: Status
+
+on:
+  schedule:
+    - cron: "*/30 2-11 * * *" # днём раз в полчаса: 07:00–16:30 по Ташкенту
+    - cron: "*/10 12-15 * * *" # вечером раз в 10 минут: 17:00–20:50 – закрытие и спуск гостей
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: status
+  cancel-in-progress: false
+
+jobs:
+  status:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Previous status from the site
+        run: |
+          curl -fsS --max-time 20 https://snowbro.uz/data/status.json -o /tmp/site.json \
+            && python3 -c "import json;json.load(open('/tmp/site.json'))" \
+            && cp /tmp/site.json public/data/status.json \
+            || echo "с сайта не прочитался – начинаем с файла из репозитория"
+          cp public/data/status.json /tmp/prev.json
+
+      - name: Install OCR and ffmpeg
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq tesseract-ocr tesseract-ocr-rus ffmpeg
+
+      - name: Lift hours from the resort channel
+        run: python3 scripts/fetch-status.py || echo "канал не прочитался – оставляем прежний режим"
+
+      - name: Are the gondola cabins moving
+        run: python3 scripts/gondola-status.py || echo "камера не ответила"
+
+      - name: Upload to snowbro.uz if changed
+        env:
+          FTP_PASSWORD: ${{ secrets.FTP_PASSWORD }}
+        run: |
+          # время проверок меняется каждый раз – его не считаем изменением
+          changed=$(python3 - <<'EOF'
+          import json
+          a = json.load(open("/tmp/prev.json", encoding="utf-8"))
+          b = json.load(open("public/data/status.json", encoding="utf-8"))
+          strip = lambda d: {k: v for k, v in d.items() if k not in ("updated", "movingAt")}
+          print("yes" if strip(a) != strip(b) or b.get("moving") is True else "no")
+          EOF
+          )
+          echo "изменилось: $changed"
+          cat public/data/status.json
+          [ "$changed" = "yes" ] || exit 0
+          umask 077
+          printf 'machine server2.ahost.uz login status@snowbro.uz password %s\n' "$FTP_PASSWORD" > /tmp/netrc
+          curl -sS --ssl-reqd --retry 3 --netrc-file /tmp/netrc \
+            -T public/data/status.json ftp://server2.ahost.uz/status.json
+          rm -f /tmp/netrc
+          echo "залито"
+
+      # GitHub выключает расписание в открытом репозитории, если в нём 60 дней нет коммитов
+      # (например, летом, когда курорт не работает). Раз в месяц – пустой коммит, чтобы не уснуло.
+      - name: Keep the schedule alive
+        run: |
+          last=$(git log -1 --format=%ct)
+          if [ $(( $(date +%s) - last )) -gt $(( 30 * 86400 )) ]; then
+            git -c user.name="snowbro-status" -c user.email="actions@users.noreply.github.com" \
+              commit --allow-empty -qm "Расписание живо"
+            git push -q
+          fi
