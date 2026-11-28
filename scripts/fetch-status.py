@@ -77,6 +77,45 @@ def ocr(url: str) -> str:
         return "\n".join(out)
 
 
+HOURS = re.compile(r"^\s*([01]\d|2[0-3])[:.]?([0-5]\d)\s*-\s*([01]\d|2[0-3])[:.]?([0-5]\d)\s*$")
+
+
+def card_hours(url: str):
+    """Часы прицельно с ежедневной карточки «ПОГОДА … РЕЖИМ РАБОТЫ 09:00-17:30».
+
+    Распознавание всей карточки иногда теряет строку с часами (28.11 так и вышло – скрипт
+    откатился на вчерашний пост). Карточка всегда одного макета 4:5, часы – справа в нижней
+    плашке: вырезаем это место, увеличиваем и читаем только цифры. Чужие картинки отсекает
+    пропорция и строгий вид «ЧЧ:ММ-ЧЧ:ММ» в этом месте.
+    """
+    if not (shutil.which("tesseract") and shutil.which("ffmpeg") and shutil.which("ffprobe")):
+        return None
+    with tempfile.TemporaryDirectory() as d:
+        src, crop = os.path.join(d, "card.jpg"), os.path.join(d, "hours.png")
+        get(url, src)
+        r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                            "stream=width,height", "-of", "csv=p=0", src], capture_output=True, text=True)
+        try:
+            w, h = (int(x) for x in r.stdout.strip().split(",")[:2])
+        except ValueError:
+            return None
+        if abs(w / h - 0.8) > 0.02:
+            return None
+        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", src, "-vf",
+                        "crop=iw*0.24:ih*0.08:iw*0.62:ih*0.755,scale=iw*4:-1,format=gray", crop], check=False)
+        if not os.path.exists(crop):
+            return None
+        r = subprocess.run(["tesseract", crop, "stdout", "--psm", "7", "-c",
+                            "tessedit_char_whitelist=0123456789:-"], capture_output=True, text=True)
+        text = r.stdout.strip()
+        print("часы с карточки:", repr(text))
+        m = HOURS.match(text)
+        if not m:
+            return None
+        a, b = f"{m.group(1)}:{m.group(2)}", f"{m.group(3)}:{m.group(4)}"
+        return {"open": a, "close": b} if a < b else None
+
+
 def parse(text: str):
     found = {}
     m = RANGE.search(text) if KEYWORD.search(text) else None
@@ -92,19 +131,24 @@ def parse(text: str):
 def main():
     page = get(CHANNEL).decode("utf-8", errors="replace")
     now = dt.datetime.now(TZ)
+    prev = json.load(open(OUT, encoding="utf-8")) if os.path.exists(OUT) else {}
+    m = re.search(r"/(\d+)$", prev.get("source", ""))
+    prev_id = int(m.group(1)) if m else 0
     for p in posts(page):
         if now - p["time"] > dt.timedelta(days=3):
             break
+        # посты идут от новых к старым: дошли до того, по которому уже стоит статус, – новее ничего
+        # не нашлось, и откатываться на более старый пост нельзя (часы меняются по дням)
+        if int(p["id"]) < prev_id:
+            print(f"новее поста {prev_id} режима работы нет – статус не меняем", file=sys.stderr)
+            return
         found = parse(p["text"])
         if not found:
             for u in p["images"][:2]:
-                found = parse(ocr(u))
+                found = card_hours(u) or parse(ocr(u))
                 if found:
                     break
         if found:
-            prev = {}
-            if os.path.exists(OUT):
-                prev = json.load(open(OUT, encoding="utf-8"))
             status = {
                 "open": found.get("open", prev.get("open", "09:00")),
                 "close": found.get("close", prev.get("close", "17:00")),
