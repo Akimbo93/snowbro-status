@@ -8,4 +8,5 @@ GitHub Actions запускает проверку по расписанию (`.
 
 - `scripts/fetch-status.py` – часы работы из t.me/amirsoy_resort (текст постов и OCR ежедневной карточки)
 - `scripts/gondola-status.py` – движение кабин по кадрам камеры
+- `scripts/cams-status.py` + `.github/workflows/cams.yml` – раз в 10 минут: какие камеры в эфире → `data/cams.json` на сайте
 - `public/data/status.json` – запасной вариант, если с сайта не прочитался прежний статус
