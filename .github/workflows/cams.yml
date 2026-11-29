@@ -1,0 +1,34 @@
+# Какие камеры сейчас в эфире – раз в 10 минут, круглые сутки. Лёгкая проверка (без установки программ),
+# результат – data/cams.json на snowbro.uz (FTPS, аккаунт status@snowbro.uz – только public_html/data).
+# Сайт показывает по нему лампочки и «в эфире N из M»; если файл старый – проверяет камеры сам.
+name: Cameras
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cams
+  cancel-in-progress: true
+
+jobs:
+  cams:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check cameras
+        run: python3 scripts/cams-status.py
+      - name: Upload to snowbro.uz
+        env:
+          FTP_PASSWORD: ${{ secrets.FTP_PASSWORD }}
+        run: |
+          cat public/data/cams.json
+          umask 077
+          printf 'machine server2.ahost.uz login status@snowbro.uz password %s\n' "$FTP_PASSWORD" > /tmp/netrc
+          curl -sS --ssl-reqd --retry 3 --netrc-file /tmp/netrc -T public/data/cams.json ftp://server2.ahost.uz/cams.json
+          rm -f /tmp/netrc
