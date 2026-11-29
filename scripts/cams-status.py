@@ -7,6 +7,10 @@ status 1 – поток включён, плеер его показывает; 
 «Поток выключен пользователем»). Раньше смотрели в HLS-поток, но он бывает пустым и у живой камеры
 (29.11 «Нижнее плато» показывало видео, а HLS отдавал пустой ответ) – ложное «выключена».
 Сайт читает этот файл, а если он старый – спрашивает ipeye сам тем же запросом.
+
+Ещё – в каком формате камера передаёт видео (hevc: { devId: true/false }): H.265 в MPEG-TS iPhone
+в браузере не показывает, сайт тогда даёт последний кадр. Узнаём по первому кусочку HLS-потока: в таблице
+потоков MPEG-TS тип 0x24 – H.265, 0x1B – H.264. Перейдёт камера на H.264 – на iPhone само появится видео.
 """
 import datetime as dt
 import json
@@ -27,12 +31,57 @@ CAMS = {
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36"}
 
 
+def get(url: str, timeout: float, limit: int | None = None) -> bytes:
+    with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=timeout) as r:
+        return r.read(limit) if limit else r.read()
+
+
+def ts_video_type(data: bytes) -> int | None:
+    """Тип видеопотока из таблиц PAT/PMT в начале кусочка MPEG-TS."""
+    pmt_pid = None
+    for i in range(0, len(data) - 188 + 1, 188):
+        pkt = data[i : i + 188]
+        if pkt[0] != 0x47 or not pkt[1] & 0x40:  # нет синхробайта или это не начало таблицы
+            continue
+        pid = ((pkt[1] & 0x1F) << 8) | pkt[2]
+        off = 5 + pkt[4] if pkt[3] & 0x20 else 4  # после поля адаптации, если оно есть
+        off += 1 + pkt[off]  # pointer field
+        if pid == 0 and pkt[off] == 0x00:  # PAT: первая программа – адрес PMT
+            pmt_pid = ((pkt[off + 10] & 0x1F) << 8) | pkt[off + 11]
+        elif pmt_pid is not None and pid == pmt_pid and pkt[off] == 0x02:  # PMT: список потоков
+            length = ((pkt[off + 1] & 0x0F) << 8) | pkt[off + 2]
+            info = ((pkt[off + 10] & 0x0F) << 8) | pkt[off + 11]
+            j, end = off + 12 + info, min(len(pkt), off + 3 + length - 4)
+            while j + 5 <= end:
+                kind = pkt[j]
+                if kind in (0x1B, 0x24):
+                    return kind
+                j += 5 + (((pkt[j + 3] & 0x0F) << 8) | pkt[j + 4])
+    return None
+
+
+def is_hevc(server: str, dev: str) -> bool | None:
+    """True – H.265, False – H.264, None – не узнали (поток не ответил)."""
+    try:
+        base = f"https://{server}/api/v1/stream/{dev}/hls/"
+        playlist = get(base + "index.m3u8", 30).decode("utf-8", "replace")
+        seg = next((l.strip() for l in playlist.splitlines() if l.strip() and not l.startswith("#")), None)
+        if not seg:
+            return None
+        kind = ts_video_type(get(base + seg, 30, 188 * 400))
+        return None if kind is None else kind == 0x24
+    except Exception as e:  # noqa: BLE001
+        print(dev[:8], "формат не узнали:", e)
+        return None
+
+
 def state(dev: str) -> str:
     try:
         req = urllib.request.Request(f"https://ipeye.ru/webs/stream_info.php?devid={dev}", headers=UA)
         with urllib.request.urlopen(req, timeout=20) as r:
             info = json.loads(r.read().decode("utf-8", errors="replace"))
         if info.get("status") == 1:
+            SERVER[dev] = info.get("server", "")
             return "online"
         if info.get("status") == 0:
             print(dev[:8], "выключена:", info.get("message", ""))
@@ -43,13 +92,20 @@ def state(dev: str) -> str:
         return "unknown"
 
 
+SERVER: dict[str, str] = {}
+
+
 def main():
     cams = {dev: state(dev) for dev in CAMS}
+    hevc = {}
     for dev, st in cams.items():
-        print(f"{CAMS[dev]}: {st}")
+        h = is_hevc(SERVER[dev], dev) if st == "online" and SERVER.get(dev) else None
+        if h is not None:
+            hevc[dev] = h
+        print(f"{CAMS[dev]}: {st}" + ("" if h is None else f", {'H.265' if h else 'H.264'}"))
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
     with open(OUT, "w", encoding="utf-8") as f:
-        json.dump({"updated": dt.datetime.now(TZ).strftime("%Y-%m-%dT%H:%M%z"), "cams": cams}, f, ensure_ascii=False, indent=2)
+        json.dump({"updated": dt.datetime.now(TZ).strftime("%Y-%m-%dT%H:%M%z"), "cams": cams, "hevc": hevc}, f, ensure_ascii=False, indent=2)
 
 
 if __name__ == "__main__":
