@@ -27,8 +27,8 @@ CAMS = {
 UA = {"User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1"}
 
 
-def get(url: str) -> str:
-    with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=20) as r:
+def get(url: str, timeout: float = 20) -> str:
+    with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=timeout) as r:
         return r.read().decode("utf-8", errors="replace")
 
 
@@ -39,7 +39,12 @@ def state(dev: str) -> str:
         if not m:
             return "unknown"
         url = "https:" + m.group(1) if m.group(1).startswith("//") else m.group(1)
-        return "online" if "#EXTINF" in get(url) else "offline"
+        # сервер ipeye запускает трансляцию по первому запросу и до ~20 с ждёт камеру: пустой ответ
+        # бывает и у живой камеры, которую только начали «будить», – поэтому вторая попытка
+        for _ in range(2):
+            if "#EXTINF" in get(url, timeout=40):
+                return "online"
+        return "offline"
     except Exception as e:  # noqa: BLE001 – любая сетевая ошибка: статус неизвестен
         print(dev[:8], "ошибка:", e)
         return "unknown"
