@@ -157,6 +157,8 @@ def main():
                 "source": f"https://t.me/amirsoy_resort/{p['id']}",
                 "updated": now.strftime("%Y-%m-%dT%H:%M%z"),
             }
+            # кабины и «встали на сегодня» – хозяйство gondola-status.py, не теряем при перезаписи
+            status.update({k: prev[k] for k in ("moving", "movingAt", "stoppedDay") if k in prev})
             os.makedirs(os.path.dirname(OUT), exist_ok=True)
             json.dump(status, open(OUT, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
             print("статус:", status)

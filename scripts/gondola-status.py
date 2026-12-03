@@ -9,8 +9,16 @@
 встали – не больше 0,07 % (шум камеры ночью). Поэтому «едут», если хотя бы в одном куске
 из трёх движение больше 2 %: порог в 30 раз выше шума, а три куска перекрывают промежутки.
 
+03.12.2026 – ложные «едут» вечером, когда кабины давно стояли: через камеру шли облака и туман (меняется
+весь кадр, на тросе до 91 %), ночью ИК-подсветка делает из снежинок у объектива яркие пятна. Поэтому:
+1) «едут» – только если меняется участок троса, а контрольный участок кадра (склон справа) – в разы меньше:
+   туман, снег, смена подсветки, ратрак на склоне меняют весь кадр или контроль, кабины – свой участок;
+2) после закрытия две проверки подряд «стоят» – кабины встали на сегодня (stoppedDay), до утра камеру
+   не спрашиваем: вечером они снова не поедут, а ратрак и снегопад позже уже ничего не перепутают.
+
 Результат дописывается в public/data/status.json: moving (true / false / null – камера
-не ответила) и movingAt – когда проверили. Нужен только ffmpeg (в GitHub Actions он есть).
+не ответила), movingAt – когда проверили, stoppedDay – день, когда кабины встали после закрытия.
+Нужен только ffmpeg (в GitHub Actions он есть).
 Запуск: python3 scripts/gondola-status.py
 """
 import datetime as dt
@@ -32,6 +40,8 @@ W, H = 160, 120
 ROI = (0.12, 0.30, 0.62, 0.80)  # участок с тросом: от станции к опоре и вниз (доли кадра)
 PIXEL = 22  # на сколько уровней яркости пиксель должен измениться, чтобы считаться «сдвинулся»
 MOVING = 2.0  # % изменившихся пикселей на участке – кабины едут (стоят – до 0,07 %)
+CONTROL = (0.65, 0.15, 0.98, 0.95)  # склон справа, без троса: здесь меняется только «весь кадр» (туман, снег, свет)
+LOCAL = 4  # трос должен меняться хотя бы вчетверо сильнее контроля
 
 
 def ffmpeg() -> str:
@@ -57,8 +67,21 @@ def segment() -> bytes:
     return get(base + names[-1])
 
 
-def motion(ts: bytes, exe: str) -> float:
-    """% пикселей участка троса, изменившихся между первым и последним кадром куска."""
+def changed(a: bytes, b: bytes, box) -> float:
+    """% пикселей участка (доли кадра), изменившихся между двумя кадрами."""
+    x0, y0, x1, y1 = int(box[0] * W), int(box[1] * H), int(box[2] * W), int(box[3] * H)
+    n = total = 0
+    for y in range(y0, y1):
+        row = y * W
+        for x in range(x0, x1):
+            total += 1
+            if abs(a[row + x] - b[row + x]) > PIXEL:
+                n += 1
+    return n * 100 / total
+
+
+def motion(ts: bytes, exe: str) -> tuple[float, float]:
+    """% изменившихся пикселей между первым и последним кадром куска: на тросе и на контрольном участке."""
     with tempfile.TemporaryDirectory() as d:
         src = os.path.join(d, "seg.ts")
         with open(src, "wb") as f:
@@ -70,19 +93,24 @@ def motion(ts: bytes, exe: str) -> float:
     if r.returncode or n < 2:
         raise RuntimeError("видео не раскодировалось")
     a, b = r.stdout[: W * H], r.stdout[(n - 1) * W * H : n * W * H]
-    x0, y0, x1, y1 = int(ROI[0] * W), int(ROI[1] * H), int(ROI[2] * W), int(ROI[3] * H)
-    changed = total = 0
-    for y in range(y0, y1):
-        row = y * W
-        for x in range(x0, x1):
-            total += 1
-            if abs(a[row + x] - b[row + x]) > PIXEL:
-                changed += 1
-    return changed * 100 / total
+    return changed(a, b, ROI), changed(a, b, CONTROL)
+
+
+def minutes(t: str) -> int:
+    return int(t[:2]) * 60 + int(t[3:5])
 
 
 def main():
     sys.stdout.reconfigure(encoding="utf-8")
+    status = json.load(open(OUT, encoding="utf-8")) if os.path.exists(OUT) else {}
+    now = dt.datetime.now(TZ)
+    today = now.strftime("%Y-%m-%d")
+    after_close = now.hour * 60 + now.minute >= minutes(status.get("close", "17:00"))
+    stamp = now.strftime("%Y-%m-%dT%H:%M%z")
+    if after_close and status.get("stoppedDay") == today:
+        status["moving"], status["movingAt"] = False, stamp
+        json.dump(status, open(OUT, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+        return print("кабины уже встали сегодня после закрытия – камеру не спрашиваем")
     exe = ffmpeg()
     scores = []
     for i in range(3):
@@ -92,13 +120,19 @@ def main():
             print("кусок не получился:", e)
         if i < 2:
             time.sleep(6)
-    moving = True if any(s >= MOVING for s in scores) else (False if len(scores) >= 2 else None)
-    status = json.load(open(OUT, encoding="utf-8")) if os.path.exists(OUT) else {}
-    status["moving"] = moving
-    status["movingAt"] = dt.datetime.now(TZ).strftime("%Y-%m-%dT%H:%M%z")
+    # едут – если хотя бы в одном куске трос меняется заметно и сильнее остального кадра
+    moving = True if any(r >= MOVING and r >= LOCAL * c for r, c in scores) else (False if len(scores) >= 2 else None)
+    # после закрытия вторая проверка подряд «стоят» – встали на сегодня
+    prev_at = str(status.get("movingAt", ""))
+    was = status.get("moving") is False and prev_at.startswith(today) and minutes(prev_at[11:16]) >= minutes(status.get("close", "17:00"))
+    if after_close and moving is False and was:
+        status["stoppedDay"] = today
+    status["moving"], status["movingAt"] = moving, stamp
     with open(OUT, "w", encoding="utf-8") as f:
         json.dump(status, f, ensure_ascii=False, indent=2)
-    print("движение на тросе, %:", [round(s, 1) for s in scores], "→ едут" if moving else "→ стоят" if moving is False else "→ неизвестно")
+    print("движение, % (трос / контроль):", [(round(r, 1), round(c, 1)) for r, c in scores],
+          "→ едут" if moving else "→ стоят" if moving is False else "→ неизвестно",
+          "· встали на сегодня" if status.get("stoppedDay") == today else "")
 
 
 if __name__ == "__main__":
