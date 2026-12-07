@@ -24,6 +24,11 @@ jobs:
       - uses: actions/checkout@v4
       - name: Check cameras
         run: python3 scripts/cams-status.py
+      # облако на склоне по кадрам камер (днём): data/clouds.json – сайт рисует облако на карте на нужной высоте
+      - name: Clouds on cameras
+        continue-on-error: true
+        timeout-minutes: 4
+        run: python3 scripts/cloud-status.py
       - name: Upload to snowbro.uz
         env:
           FTP_PASSWORD: ${{ secrets.FTP_PASSWORD }}
@@ -32,4 +37,5 @@ jobs:
           umask 077
           printf 'machine server2.ahost.uz login status@snowbro.uz password %s\n' "$FTP_PASSWORD" > /tmp/netrc
           curl -sS --ssl-reqd --retry 3 --netrc-file /tmp/netrc -T public/data/cams.json ftp://server2.ahost.uz/cams.json
+          if [ -f public/data/clouds.json ]; then curl -sS --ssl-reqd --retry 3 --netrc-file /tmp/netrc -T public/data/clouds.json ftp://server2.ahost.uz/clouds.json || true; fi
           rm -f /tmp/netrc
