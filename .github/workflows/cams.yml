@@ -28,7 +28,11 @@ jobs:
       - name: Clouds on cameras
         continue-on-error: true
         timeout-minutes: 4
-        run: python3 scripts/cloud-status.py
+        # ffmpeg – только днём (ночью кадры не смотрим): готовый из pip, быстрее apt
+        run: |
+          h=$(TZ=Asia/Tashkent date +%-H)
+          if [ "$h" -ge 9 ] && [ "$h" -le 16 ]; then pip install -q imageio-ffmpeg; fi
+          python3 scripts/cloud-status.py
       - name: Upload to snowbro.uz
         env:
           FTP_PASSWORD: ${{ secrets.FTP_PASSWORD }}

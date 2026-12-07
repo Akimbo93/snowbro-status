@@ -13,7 +13,7 @@
 Результат: public/data/clouds.json – { updated, cams: { devId: { sharp, fog: true / false / null } },
 summit / base: true (в облаке) / false / null – по камерам вершины (2290 м) и низины (1630 м), hist }.
 Историю берём из прошлого файла на сайте (задание в GitHub Actions ничего не хранит между запусками).
-Нужен ffmpeg (в GitHub Actions он есть).
+Днём нужен ffmpeg: в GitHub Actions – пакет imageio-ffmpeg (ставится только днём, см. cams.yml).
 Запуск: python3 scripts/cloud-status.py
 """
 import datetime as dt
@@ -47,7 +47,7 @@ def ffmpeg() -> str:
     exe = shutil.which("ffmpeg")
     if exe:
         return exe
-    import imageio_ffmpeg  # на своём компьютере – ffmpeg из пакета imageio
+    import imageio_ffmpeg  # готовый ffmpeg из пакета imageio-ffmpeg
 
     return imageio_ffmpeg.get_ffmpeg_exe()
 
@@ -99,7 +99,7 @@ def main():
     hist: dict[str, dict[str, float]] = prev.get("hist", {})
     # светло: зимой примерно 8:00–17:00 по Ташкенту, по краям дня свет слабый – не мерим
     daylight = 9 * 60 <= now.hour * 60 + now.minute <= 16 * 60 + 30
-    exe = ffmpeg()
+    exe = ffmpeg() if daylight else ""
     cams = {}
     for dev, (name, elev) in CAMS.items():
         st = {"sharp": None, "fog": None}
