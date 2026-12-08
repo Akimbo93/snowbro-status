@@ -1,3 +1,5 @@
 __pycache__/
 *.pyc
 public/data/cams.json
+public/data/clouds.json
+public/data/lights.json
