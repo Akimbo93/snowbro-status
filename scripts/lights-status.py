@@ -91,7 +91,9 @@ def main():
     now = dt.datetime.now(TZ)
     stamp = now.strftime("%Y-%m-%dT%H:%M%z")
     try:
-        prev = json.loads(get(PREV))
+        # метка времени в адресе: без неё кэш хостинга отдавал файл двадцатиминутной давности, и каждый второй
+        # замер терялся – переключение запаздывало на ~30 минут (08.12.2026)
+        prev = json.loads(get(f"{PREV}?t={int(now.timestamp())}"))
     except Exception:  # noqa: BLE001 – первый запуск или сайт не ответил: история с нуля
         prev = {}
     reads: list = prev.get("reads", [])[-99:]
