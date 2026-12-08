@@ -68,11 +68,12 @@ def frames() -> list[bytes]:
         with open(src, "wb") as f:
             f.write(get(base + names[-1], 30))
         # весь кусок по порядку: перемотка внутрь даёт серый кадр без опорного
-        r = subprocess.run([ffmpeg(), "-loglevel", "error", "-i", src, "-vf", f"select='not(mod(n,8))',scale={W}:{H},format=gray",
-                            "-vsync", "vfr", "-f", "rawvideo", "pipe:1"], capture_output=True, timeout=90)
+        # все кадры (~50 за 2 с, ~15 МБ), берём каждый 8-й: фильтр select с -vsync / -fps_mode в разных ffmpeg разный
+        r = subprocess.run([ffmpeg(), "-loglevel", "error", "-i", src, "-vf", f"scale={W}:{H},format=gray", "-f", "rawvideo", "pipe:1"],
+                           capture_output=True, timeout=90)
     if r.returncode:
         raise RuntimeError("ffmpeg: " + r.stderr.decode("utf-8", "replace")[-300:])
-    return [r.stdout[i * W * H : (i + 1) * W * H] for i in range(len(r.stdout) // (W * H))]
+    return [r.stdout[i * W * H : (i + 1) * W * H] for i in range(0, len(r.stdout) // (W * H), 8)]
 
 
 def score(px: bytes) -> int:
