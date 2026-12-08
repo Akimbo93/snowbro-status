@@ -13,7 +13,7 @@
 с фарами) не переключит. Днём (09:00–15:30) не смотрим: фонари не горят, а солнце на снегу даёт ложные пятна.
 
 Результат: public/data/lights.json – { updated, on: true / false / null, since – с какого замера так, score – последний
-замер, reads – последние замеры, log – последние 60 переключений (когда включили и выключили – для подбора порогов и
+замер, reads – последние 100 замеров (~17 ч: вся ночь – для проверки порогов утром), log – последние 60 переключений (когда включили и выключили – для подбора порогов и
 для владельца) }. Историю берём из прошлого файла на сайте (задание в GitHub Actions ничего не хранит).
 Нужен ffmpeg (в GitHub Actions – пакет imageio-ffmpeg, см. cams.yml).
 Запуск: python3 scripts/lights-status.py
@@ -94,7 +94,7 @@ def main():
         prev = json.loads(get(PREV))
     except Exception:  # noqa: BLE001 – первый запуск или сайт не ответил: история с нуля
         prev = {}
-    reads: list = prev.get("reads", [])[-11:]
+    reads: list = prev.get("reads", [])[-99:]
     log: list = prev.get("log", [])[-59:]
     on, since = prev.get("on"), prev.get("since")
 
