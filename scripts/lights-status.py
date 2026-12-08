@@ -55,14 +55,14 @@ def get(url: str, timeout: float = 20) -> bytes:
 
 
 def frames() -> list[bytes]:
-    """Каждый 8-й кадр последнего кусочка видео, серые 640×480; пусто – камера не в эфире или не ответила."""
+    """Каждый 8-й кадр последнего кусочка видео, серые 640×480; камера не в эфире или не ответила – исключение."""
     info = json.loads(get(f"https://ipeye.ru/webs/stream_info.php?devid={DEV}"))
     if info.get("status") != 1:
-        return []
+        raise RuntimeError("камера не в эфире")
     base = f"https://{info['server']}/api/v1/stream/{DEV}/hls/"
     names = [l.strip() for l in get(base + "index.m3u8").decode("utf-8", "replace").splitlines() if l.strip() and not l.startswith("#")]
     if not names:
-        return []
+        raise RuntimeError("HLS пустой")
     with tempfile.TemporaryDirectory() as d:
         src = os.path.join(d, "seg.ts")
         with open(src, "wb") as f:
@@ -70,8 +70,9 @@ def frames() -> list[bytes]:
         # весь кусок по порядку: перемотка внутрь даёт серый кадр без опорного
         r = subprocess.run([ffmpeg(), "-loglevel", "error", "-i", src, "-vf", f"select='not(mod(n,8))',scale={W}:{H},format=gray",
                             "-vsync", "vfr", "-f", "rawvideo", "pipe:1"], capture_output=True, timeout=90)
-    n = len(r.stdout) // (W * H)
-    return [r.stdout[i * W * H : (i + 1) * W * H] for i in range(n)] if not r.returncode else []
+    if r.returncode:
+        raise RuntimeError("ffmpeg: " + r.stderr.decode("utf-8", "replace")[-300:])
+    return [r.stdout[i * W * H : (i + 1) * W * H] for i in range(len(r.stdout) // (W * H))]
 
 
 def score(px: bytes) -> int:
