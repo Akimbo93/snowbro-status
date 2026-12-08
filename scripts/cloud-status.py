@@ -93,7 +93,7 @@ def main():
     now = dt.datetime.now(TZ)
     day = now.strftime("%Y-%m-%d")
     try:
-        prev = json.loads(get(PREV))
+        prev = json.loads(get(f"{PREV}?t={int(now.timestamp())}"))  # мимо кэша хостинга
     except Exception:  # noqa: BLE001 – первый запуск или сайт не ответил: история с нуля
         prev = {}
     hist: dict[str, dict[str, float]] = prev.get("hist", {})
