@@ -24,10 +24,10 @@ jobs:
       - uses: actions/checkout@v4
       - name: Check cameras
         run: python3 scripts/cams-status.py
-      # ffmpeg для кадров камер – готовый из pip (на сервере GitHub его нет), быстрее apt
+      # ffmpeg для кадров камер – готовый из pip (на сервере GitHub его нет), быстрее apt; numpy – для снега по камерам
       - name: ffmpeg
         continue-on-error: true
-        run: pip install -q imageio-ffmpeg
+        run: pip install -q imageio-ffmpeg numpy
       # облако на склоне по кадрам камер (днём): data/clouds.json – сайт рисует облако на карте на нужной высоте
       - name: Clouds on cameras
         continue-on-error: true
@@ -38,6 +38,11 @@ jobs:
         continue-on-error: true
         timeout-minutes: 3
         run: python3 scripts/lights-status.py
+      # идёт ли снег по камерам вершины – ТЕНЕВОЙ режим: data/precip.json копит замеры, сайт его пока не читает
+      - name: Snowfall on cameras (shadow)
+        continue-on-error: true
+        timeout-minutes: 3
+        run: python3 scripts/precip-status.py
       - name: Upload to snowbro.uz
         env:
           FTP_PASSWORD: ${{ secrets.FTP_PASSWORD }}
@@ -47,5 +52,6 @@ jobs:
           printf 'machine server2.ahost.uz login status@snowbro.uz password %s\n' "$FTP_PASSWORD" > /tmp/netrc
           curl -sS --ssl-reqd --retry 3 --netrc-file /tmp/netrc -T public/data/cams.json ftp://server2.ahost.uz/cams.json
           if [ -f public/data/clouds.json ]; then curl -sS --ssl-reqd --retry 3 --netrc-file /tmp/netrc -T public/data/clouds.json ftp://server2.ahost.uz/clouds.json || true; fi
+          if [ -f public/data/precip.json ]; then curl -sS --ssl-reqd --retry 3 --netrc-file /tmp/netrc -T public/data/precip.json ftp://server2.ahost.uz/precip.json || true; fi
           if [ -f public/data/lights.json ]; then curl -sS --ssl-reqd --retry 3 --netrc-file /tmp/netrc -T public/data/lights.json ftp://server2.ahost.uz/lights.json || true; fi
           rm -f /tmp/netrc

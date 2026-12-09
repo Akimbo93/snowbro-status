@@ -3,3 +3,4 @@ __pycache__/
 public/data/cams.json
 public/data/clouds.json
 public/data/lights.json
+public/data/precip.json
