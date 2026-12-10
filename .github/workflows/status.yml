@@ -38,8 +38,15 @@ jobs:
             || echo "с сайта не прочитался – начинаем с файла из репозитория"
           cp public/data/status.json /tmp/prev.json
 
+      # зеркало пакетов GitHub иногда отвечает пустым списком (10.12.2026 в 17:50 «Unable to locate package») – тогда
+      # проверка кабин не шла, и сайт держал «едут» из прошлой проверки; повторяем до трёх раз с паузой
       - name: Install OCR and ffmpeg
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq tesseract-ocr tesseract-ocr-rus ffmpeg
+        run: |
+          for i in 1 2 3; do
+            sudo apt-get update -qq -o Acquire::Retries=3 && sudo apt-get install -y -qq tesseract-ocr tesseract-ocr-rus ffmpeg && exit 0
+            echo "попытка $i не удалась, ждём"; sleep 20
+          done
+          exit 1
 
       - name: Lift hours from the resort channel
         env:
