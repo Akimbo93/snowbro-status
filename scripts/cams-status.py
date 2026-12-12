@@ -8,6 +8,10 @@ status 1 – поток включён, плеер его показывает; 
 (29.11 «Нижнее плато» показывало видео, а HLS отдавал пустой ответ) – ложное «выключена».
 Сайт читает этот файл, а если он старый – спрашивает ipeye сам тем же запросом.
 
+Но status 1 – ещё не эфир: упавшую камеру ipeye продолжает отдавать «в эфире», крутя по кругу последние секунды
+записи (12.12.2026 вершина с 16:49 до ночи). Поэтому у включённой камеры смотрим и HLS: список кусков застыл –
+"offline" (hls.stalled). Пустой HLS – не повод: у живой камеры он бывает пустым.
+
 Ещё – в каком формате камера передаёт видео (hevc: { devId: true/false }): H.265 в MPEG-TS iPhone
 в браузере не показывает, сайт тогда даёт последний кадр. Узнаём по первому кусочку HLS-потока: в таблице
 потоков MPEG-TS тип 0x24 – H.265, 0x1B – H.264. Перейдёт камера на H.264 – на iPhone само появится видео.
@@ -16,6 +20,8 @@ import datetime as dt
 import json
 import os
 import urllib.request
+
+from hls import segments, stalled
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(os.path.dirname(HERE), "public", "data", "cams.json")
@@ -60,19 +66,21 @@ def ts_video_type(data: bytes) -> int | None:
     return None
 
 
-def is_hevc(server: str, dev: str) -> bool | None:
-    """True – H.265, False – H.264, None – не узнали (поток не ответил)."""
+def probe(server: str, dev: str) -> tuple[bool, bool | None]:
+    """(застыл ли поток, формат: True – H.265, False – H.264, None – не узнали)."""
     try:
         base = f"https://{server}/api/v1/stream/{dev}/hls/"
-        playlist = get(base + "index.m3u8", 30).decode("utf-8", "replace")
-        seg = next((l.strip() for l in playlist.splitlines() if l.strip() and not l.startswith("#")), None)
-        if not seg:
-            return None
-        kind = ts_video_type(get(base + seg, 30, 188 * 400))
-        return None if kind is None else kind == 0x24
-    except Exception as e:  # noqa: BLE001
-        print(dev[:8], "формат не узнали:", e)
-        return None
+        get30 = lambda u: get(u, 30)  # noqa: E731
+        names = segments(base, get30)
+        if not names:
+            return False, None
+        if stalled(base, get30, names):
+            return True, None
+        kind = ts_video_type(get(base + names[0], 30, 188 * 400))
+        return False, None if kind is None else kind == 0x24
+    except Exception as e:  # noqa: BLE001 – поток не ответил: статус остаётся по stream_info
+        print(dev[:8], "HLS не проверили:", e)
+        return False, None
 
 
 def state(dev: str) -> str:
@@ -98,11 +106,13 @@ SERVER: dict[str, str] = {}
 def main():
     cams = {dev: state(dev) for dev in CAMS}
     hevc = {}
-    for dev, st in cams.items():
-        h = is_hevc(SERVER[dev], dev) if st == "online" and SERVER.get(dev) else None
+    for dev, st in list(cams.items()):
+        frozen, h = probe(SERVER[dev], dev) if st == "online" and SERVER.get(dev) else (False, None)
+        if frozen:
+            cams[dev] = st = "offline"
         if h is not None:
             hevc[dev] = h
-        print(f"{CAMS[dev]}: {st}" + ("" if h is None else f", {'H.265' if h else 'H.264'}"))
+        print(f"{CAMS[dev]}: {st}" + (" (поток застыл)" if frozen else "") + ("" if h is None else f", {'H.265' if h else 'H.264'}"))
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
     with open(OUT, "w", encoding="utf-8") as f:
         json.dump({"updated": dt.datetime.now(TZ).strftime("%Y-%m-%dT%H:%M%z"), "cams": cams, "hevc": hevc}, f, ensure_ascii=False, indent=2)

@@ -53,6 +53,8 @@ import sys
 import tempfile
 import urllib.request
 
+from hls import segments, stalled
+
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -100,13 +102,13 @@ def decode(src: str, exe: str) -> np.ndarray:
 
 
 def segment(dev: str, exe: str) -> np.ndarray | None:
-    """Кадры последнего кусочка видео; None – камера не в эфире или HLS пустой."""
+    """Кадры последнего кусочка видео; None – камера не в эфире, HLS пустой или застыл (крутит старую запись)."""
     info = json.loads(get(f"https://ipeye.ru/webs/stream_info.php?devid={dev}"))
     if info.get("status") != 1:
         return None
     base = f"https://{info['server']}/api/v1/stream/{dev}/hls/"
-    names = [l.strip() for l in get(base + "index.m3u8").decode("utf-8", "replace").splitlines() if l.strip() and not l.startswith("#")]
-    if not names:
+    names = segments(base, get)
+    if not names or stalled(base, get, names):
         return None
     with tempfile.TemporaryDirectory() as d:
         src = os.path.join(d, "seg.ts")

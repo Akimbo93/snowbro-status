@@ -28,6 +28,8 @@ import sys
 import tempfile
 import urllib.request
 
+from hls import segments, stalled
+
 DEV = "7c8231e409fe4d5f9450384993720b5e"  # Вершина Север
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(os.path.dirname(HERE), "public", "data", "lights.json")
@@ -65,9 +67,11 @@ def frames() -> list[bytes]:
     if info.get("status") != 1:
         raise RuntimeError("камера не в эфире")
     base = f"https://{info['server']}/api/v1/stream/{DEV}/hls/"
-    names = [l.strip() for l in get(base + "index.m3u8").decode("utf-8", "replace").splitlines() if l.strip() and not l.startswith("#")]
+    names = segments(base, get)
     if not names:
         raise RuntimeError("HLS пустой")
+    if stalled(base, get, names):
+        raise RuntimeError("поток застыл – камера не в эфире")
     with tempfile.TemporaryDirectory() as d:
         src = os.path.join(d, "seg.ts")
         with open(src, "wb") as f:

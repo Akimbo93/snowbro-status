@@ -31,6 +31,8 @@ import tempfile
 import time
 import urllib.request
 
+from hls import segments
+
 DEV = "7c8231e409fe4d5f9450384993720b5e"  # Вершина Север
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(os.path.dirname(HERE), "public", "data", "status.json")
@@ -58,13 +60,16 @@ def get(url: str) -> bytes:
         return r.read()
 
 
-def segment() -> bytes:
+def segment() -> tuple[str, bytes]:
+    """Последний кусок видео и его имя."""
     info = json.loads(get(f"https://ipeye.ru/webs/stream_info.php?devid={DEV}"))
     if info.get("status") != 1:
         raise RuntimeError("камера не в эфире")
     base = f"https://{info['server']}/api/v1/stream/{DEV}/hls/"
-    names = [l for l in get(base + "index.m3u8").decode().splitlines() if l.endswith(".ts")]
-    return get(base + names[-1])
+    names = segments(base, get)
+    if not names:
+        raise RuntimeError("HLS пустой")
+    return names[-1], get(base + names[-1])
 
 
 def changed(a: bytes, b: bytes, box) -> float:
@@ -112,14 +117,21 @@ def main():
         json.dump(status, open(OUT, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
         return print("кабины уже встали сегодня после закрытия – камеру не спрашиваем")
     exe = ffmpeg()
-    scores = []
+    scores, seen = [], set()
     for i in range(3):
         try:
-            scores.append(motion(segment(), exe))
+            name, ts = segment()
+            seen.add(name)
+            scores.append(motion(ts, exe))
         except Exception as e:
             print("кусок не получился:", e)
         if i < 2:
             time.sleep(6)
+    # три раза за 12 с один и тот же кусок – поток застыл (hls.py): камера крутит старую запись, по ней кабины
+    # «ехали» в 21:42 (12.12.2026). Тогда не знаем – как будто камера не ответила
+    if len(scores) == 3 and len(seen) == 1:
+        print("поток застыл – камера не в эфире")
+        scores = []
     # едут – если хотя бы в одном куске трос меняется заметно и сильнее остального кадра
     moving = True if any(r >= MOVING and r >= LOCAL * c for r, c in scores) else (False if len(scores) >= 2 else None)
     # после закрытия вторая проверка подряд «стоят» – встали на сегодня
