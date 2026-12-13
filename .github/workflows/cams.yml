@@ -38,7 +38,7 @@ jobs:
         continue-on-error: true
         timeout-minutes: 3
         run: python3 scripts/lights-status.py
-      # идёт ли снег по камерам вершины – ТЕНЕВОЙ режим: data/precip.json копит замеры, сайт его пока не читает
+      # идёт ли снег по камерам вершины: data/precip.json – журнал замеров, сайт поправляет по нему погоду «сейчас» (ночью, в ИК-режиме камер)
       - name: Snowfall on cameras (shadow)
         continue-on-error: true
         timeout-minutes: 3

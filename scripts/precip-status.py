@@ -1,7 +1,8 @@
 """
-Идёт ли снег по камерам вершины Амирсоя – ТЕНЕВОЙ режим: только копим замеры, сайт файл пока не читает.
+Идёт ли снег по камерам вершины Амирсоя. Сайт читает журнал и поправляет погоду «сейчас» (camSnow в его
+lib/weather.ts) – только по замерам в ИК-режиме камеры (col, см. ниже); дневные замеры пока только копим.
 Зачем: 09.12.2026 прогноз и карта показывали снегопад, а на камерах снега не было (и бывает наоборот – снег идёт,
-а моделей он не видит). Когда наберутся замеры на настоящем снегопаде (днём и ночью), по ним поставим пороги.
+а моделей он не видит). Когда наберутся замеры на настоящем снегопаде днём, по ним поставим дневные пороги.
 
 Метрика: последний кусочек HLS камеры (~2 с, ~20 к/с, H.265), серые кадры 352×288 без верхних и нижних 12 % (подписи
 камеры). Для каждого кадра – отличие от медианы пяти соседних кадров (он сам и по два с каждой стороны): неподвижное
@@ -10,7 +11,11 @@
   m – средняя доля пикселей, отличающихся больше чем на 8 уровней яркости (%), p – её медиана по кадрам (не чувствует
   разовый проезд кабины), x – худший кадр, m24 – то же для отличия больше 24 уровней (только яркие хлопья),
   c – средняя доля клеток 8×8 с изменениями (%): хлопья рассыпаны по всему кадру, кабина или человек – в нескольких
-  клетках; lum – средняя яркость кадра (ночь, день, туман), n – сколько настоящих кадров.
+  клетках; lum – средняя яркость кадра (ночь, день, туман), n – сколько настоящих кадров;
+  col – цветность первого кадра (среднее отклонение U и V от серого): ночью в ИК-подсветке камера чёрно-белая –
+  0,00–0,01, днём и в сумерках кадр цветной. Пороги снега размечены только в ИК-режиме. По заходу солнца режим не
+  узнать: 13.12.2026 закат в 16:50, а «Юг» снимал в цвете до ~17:55 – шум матрицы в сумерках и люди на площадке
+  дали m 0,07–1,8 (как снегопад), сайт час писал «Снег» при сухом прогнозе; в ИК с 18:01 – ровно 0.
 Повторы кадров: ffmpeg без -fps_mode passthrough дописывает копии кадров до «частоты» потока (сегмент 2 с у «Севера»
 давал 199 кадров вместо 40), копия совпадает с медианой – и метрика обнулялась. Поэтому passthrough, а одинаковые
 подряд кадры (бывают и в самом потоке) выкидываем. Проверка 09.12.2026: копия сегмента с 150 падающими точками 2–3 px,
@@ -38,8 +43,8 @@
 съесть слабые мелкие хлопья, не проверено – синтетика перекодирована libx265, а не кодеком камеры.
 Камера низины (Нижнее плато, H.264) отдаёт HLS пустым – пока только вершина.
 
-Результат: public/data/precip.json – { updated, cams: { devId: { name, m, p, x, m24, c, lum, n, dup } или { name, off } },
-log – замеры за 7 дней (раз в 10 минут): { at, s / n / r: [m, p, x, m24, c, lum] или null } }. Историю берём из прошлого
+Результат: public/data/precip.json – { updated, cams: { devId: { name, m, p, x, m24, c, lum, n, dup, col } или { name, off } },
+log – замеры за 7 дней (раз в 10 минут): { at, s / n / r: [m, p, x, m24, c, lum, col] или null } }. Историю берём из прошлого
 файла на сайте (задание в GitHub Actions ничего не хранит между запусками), мимо кэша хостинга.
 Нужны ffmpeg и numpy (в GitHub Actions – пакеты imageio-ffmpeg и numpy, см. cams.yml).
 Запуск: python3 scripts/precip-status.py
@@ -73,6 +78,7 @@ CAMS = {
     "596eb07e695d415ea677aab3fb1581cd": ("Ресторан 2290", "r"),
 }
 KEEP = 7 * 24 * 6  # 7 дней по замеру в 10 минут
+CW, CH = 88, 72  # кадр для замера цветности
 
 
 def ffmpeg() -> str:
@@ -101,8 +107,18 @@ def decode(src: str, exe: str) -> np.ndarray:
     return np.frombuffer(r.stdout, np.uint8)[: len(r.stdout) // (W * H) * W * H].reshape(-1, H, W)
 
 
-def segment(dev: str, exe: str) -> np.ndarray | None:
-    """Кадры последнего кусочка видео; None – камера не в эфире, HLS пустой или застыл (крутит старую запись)."""
+def chroma(src: str, exe: str) -> float | None:
+    """Цветность первого кадра: среднее отклонение U и V от серого (0 – чёрно-белый, ИК-режим). Не вышло – None."""
+    r = subprocess.run([exe, "-loglevel", "error", "-i", src, "-frames:v", "1", "-vf", f"scale={CW}:{CH},format=yuv444p", "-f", "rawvideo", "pipe:1"],
+                       capture_output=True, timeout=90)
+    if r.returncode or len(r.stdout) < 3 * CW * CH:
+        return None
+    uv = np.frombuffer(r.stdout[: 3 * CW * CH], np.uint8).reshape(3, CH, CW)[1:].astype(np.int16)
+    return round(float(np.abs(uv - 128).mean()), 2)
+
+
+def segment(dev: str, exe: str) -> tuple[np.ndarray, float | None] | None:
+    """Кадры последнего кусочка видео и его цветность; None – камера не в эфире, HLS пустой или застыл (крутит старую запись)."""
     info = json.loads(get(f"https://ipeye.ru/webs/stream_info.php?devid={dev}"))
     if info.get("status") != 1:
         return None
@@ -114,7 +130,7 @@ def segment(dev: str, exe: str) -> np.ndarray | None:
         src = os.path.join(d, "seg.ts")
         with open(src, "wb") as f:
             f.write(get(base + names[-1], 30))
-        return decode(src, exe)
+        return decode(src, exe), chroma(src, exe)
 
 
 def measure(frames: np.ndarray) -> dict:
@@ -152,12 +168,12 @@ def main():
     cams, entry = {}, {"at": stamp}
     for dev, (name, key) in CAMS.items():
         try:
-            fr = segment(dev, exe)
-            st = {"name": name, **measure(fr)} if fr is not None else {"name": name, "off": True}
+            seg = segment(dev, exe)
+            st = {"name": name, **measure(seg[0]), "col": seg[1]} if seg else {"name": name, "off": True}
         except Exception as e:  # noqa: BLE001
             st = {"name": name, "off": True, "err": str(e)[:200]}
         cams[dev] = st
-        entry[key] = None if st.get("off") else [st["m"], st["p"], st["x"], st["m24"], st["c"], st["lum"]]
+        entry[key] = None if st.get("off") else [st["m"], st["p"], st["x"], st["m24"], st["c"], st["lum"], st["col"]]
         print(name, st)
     log.append(entry)
     out = {"updated": stamp, "cams": cams}
