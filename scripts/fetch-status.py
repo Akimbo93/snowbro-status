@@ -20,6 +20,8 @@ import subprocess
 import sys
 import tempfile
 
+# мелкие вырезы tesseract читает быстрее в один поток: на сервере GitHub потоки мешают друг другу
+os.environ.setdefault("OMP_THREAD_LIMIT", "1")
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(os.path.dirname(HERE), "public", "data", "status.json")
 CHANNEL = "https://t.me/s/amirsoy_resort"
@@ -85,15 +87,20 @@ def ocr(url: str) -> str:
 
 # «09:00-17:30»; на карточке между «17» и «:00» бывает просвет – распознавание ставит пробел
 HOURS = re.compile(r"(?<!\d)([01]\d|2[0-3])\s*[:.]?\s*([0-5]\d)\s*-+\s*([01]\d|2[0-3])\s*[:.]?\s*([0-5]\d)(?!\d)")
-# где на карточке 4:5 стоят часы (доли ширины и высоты): прежний кроп и плотный – по самой надписи
-CROPS = ("iw*0.24:ih*0.08:iw*0.62:ih*0.755", "iw*0.22:ih*0.055:iw*0.62:ih*0.765")
+# полоса карточки 4:5, где стоят плашки «РЕЖИМ РАБОТЫ» и «ТРАССЫ» (доли высоты), и две её колонки (доли ширины):
+# слева подпись, справа часы
+BAND = (0.68, 0.24)
+LABELS, TIMES = (0.27, 0.27), (0.62, 0.24)
+ROW = 0.055  # высота строки с часами
+# чьи часы: подпись плашки. Без подписи часы не берём: перепутать подъёмники с трассами хуже, чем не прочитать
+LABEL = {"lifts": re.compile(r"РЕЖИМ|РАБОТ|VAQT|VAOT", re.I), "trails": re.compile(r"ТРАСС|TRASS", re.I)}
 # как готовим вырез: просто серый и двухцветный (тёмные цифры на светлом стекле; при белом снеге
 # за стеклом серый вырез почти без контраста)
 PREP = ("format=gray", "format=gray,lutyuv=y='if(lt(val,120),0,255)'")
 
 
 def is_card(path: str) -> bool:
-    """Ежедневная карточка курорта – картинка 4:5 (видео и фото в канале квадратные или 16:9)."""
+    """Картинка 4:5, как ежедневная карточка курорта (видео и фото в канале квадратные или 16:9)."""
     r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
                         "stream=width,height", "-of", "csv=p=0", path], capture_output=True, text=True)
     try:
@@ -103,42 +110,81 @@ def is_card(path: str) -> bool:
     return abs(w / h - 0.8) <= 0.02
 
 
-def card_hours(url: str):
-    """Часы прицельно с ежедневной карточки «ПОГОДА … РЕЖИМ РАБОТЫ 09:00-17:30».
+def read_box(src: str, x: float, w: float, y: float, h: float, zoom: int, prep: str, *args: str) -> str:
+    """Вырез карточки (доли ширины и высоты), увеличенный и прочитанный tesseract."""
+    crop = os.path.join(os.path.dirname(src), "crop.png")
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", src, "-vf",
+                    f"crop=iw*{w}:ih*{h:.4f}:iw*{x}:ih*{y:.4f},scale=iw*{zoom}:-1,{prep}", crop], check=True)
+    r = subprocess.run(["tesseract", crop, "stdout", *args], capture_output=True)
+    return r.stdout.decode(errors="replace")
 
-    Распознавание всей карточки иногда теряет строку с часами (28.11 так и вышло – скрипт
-    откатился на вчерашний пост). Карточка всегда одного макета 4:5, часы – справа в нижней
-    плашке: вырезаем это место, увеличиваем и читаем только цифры. 04.12 строгий разбор не принял
-    прочитанное (пробел, лишний знак с края плашки при белом снеге за стеклом) – теперь несколько
-    вырезов и подготовок, а часы ищутся в строке, а не требуются ею целиком.
-    Возвращает (часы или None, это карточка ли вообще).
+
+def label_rows(src: str) -> dict:
+    """Где на карточке плашки: чья (lifts, trails) → середина строки, доля высоты карточки."""
+    rows = {}
+    for prep in PREP:
+        for psm in ("6", "11"):
+            tsv = read_box(src, *LABELS, *BAND, 3, prep, "-l", "rus+eng", "--psm", psm, "tsv")
+            page = 0
+            for line in tsv.splitlines()[1:]:
+                c = line.split("\t")
+                if c[0] == "1":
+                    page = int(c[9])  # высота выреза в точках
+                for who, word in LABEL.items():
+                    if len(c) == 12 and page and word.search(c[11]):
+                        rows.setdefault(who, []).append(BAND[0] + BAND[1] * (int(c[7]) + int(c[9]) / 2) / page)
+        if "lifts" in rows:
+            break
+    return {who: sum(ys) / len(ys) for who, ys in rows.items()}
+
+
+def row_hours(src: str, y: float):
+    """Часы справа от подписи. Подпись в две строки – её середина гуляет, поэтому пробуем чуть выше и ниже."""
+    for dy in (0, -0.012, 0.012):
+        for prep in PREP:
+            for psm in ("7", "6"):
+                text = " ".join(read_box(src, *TIMES, y + dy - ROW / 2, ROW, 4, prep, "--psm", psm, "-c",
+                                         "tessedit_char_whitelist=0123456789:-").split())
+                m = HOURS.search(text)
+                if m:
+                    a, b = f"{m.group(1)}:{m.group(2)}", f"{m.group(3)}:{m.group(4)}"
+                    if a < b:
+                        return a, b
+    return None
+
+
+def card_hours(url: str):
+    """Часы с ежедневной карточки «ПОГОДА … РЕЖИМ РАБОТЫ 09:00-17:30 … ТРАССЫ 09:00-16:00».
+
+    Распознавание всей карточки иногда теряет строку с часами (28.11), поэтому часы читаем прицельно.
+    Плашки стоят на разной высоте: с 17.12.2026 к подъёмникам добавилась строка «ТРАССЫ» (бывает не каждый
+    день), всё сдвинулось вверх, и вырез на постоянном месте попадал между плашками – 22.12 карточка не
+    прочиталась. Теперь сначала ищем подписи, потом читаем часы на той же высоте.
+    Возвращает (часы или None, карточка ли это): True – карточка, False – другая картинка 4:5 (афиша),
+    None – не 4:5, её можно распознать целиком.
     """
     if not (shutil.which("tesseract") and shutil.which("ffmpeg") and shutil.which("ffprobe")):
-        return None, False
+        return None, None
     with tempfile.TemporaryDirectory() as d:
-        src, crop = os.path.join(d, "card.jpg"), os.path.join(d, "hours.png")
+        src = os.path.join(d, "card.jpg")
         get(url, src)
         if not is_card(src):
-            return None, False
-        for box in CROPS:
-            for prep in PREP:
-                if os.path.exists(crop):
-                    os.remove(crop)
-                subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", src, "-vf",
-                                f"crop={box},scale=iw*4:-1,{prep}", crop], check=False)
-                if not os.path.exists(crop):
-                    continue
-                for psm in ("7", "6"):
-                    r = subprocess.run(["tesseract", crop, "stdout", "--psm", psm, "-c",
-                                        "tessedit_char_whitelist=0123456789:-"], capture_output=True, text=True)
-                    text = " ".join(r.stdout.split())
-                    m = HOURS.search(text)
-                    print(f"часы с карточки ({box} · {prep[:11]} · psm {psm}):", repr(text))
-                    if m:
-                        a, b = f"{m.group(1)}:{m.group(2)}", f"{m.group(3)}:{m.group(4)}"
-                        if a < b:
-                            return {"open": a, "close": b}, True
-        return None, True
+            return None, None
+        rows = label_rows(src)
+        found = {}
+        for who, y in rows.items():
+            hours = row_hours(src, y)
+            print(f"карточка: {who} на {y:.3f} – {hours}")
+            if hours and who == "lifts":
+                found["open"], found["close"] = hours
+            elif hours:
+                found["trails"] = {"open": hours[0], "close": hours[1]}
+    # без часов подъёмников карточка не прочитана: часы одних трасс за режим дня не выдаём
+    if found.get("open"):
+        return found, True
+    # афиша бывает того же размера и со словом «ob-havo» (17.12.2026) – карточку узнаём по парковке или по обоим языкам
+    text = "" if rows else ocr(url)
+    return None, bool(rows) or bool(re.search(r"ПАРКОВ|AVTOTUR", text, re.I)) or bool(re.search("ПОГОД", text, re.I) and re.search("HAVO", text, re.I))
 
 
 def parse(text: str):
@@ -181,13 +227,15 @@ def main():
         if not found.get("open"):
             for u in p["images"][:2]:
                 hours, card = card_hours(u)
-                got = hours or parse(ocr(u))
+                # распознавание всей картинки – только не для карточки: там оно взяло бы первые попавшиеся
+                # часы, например трасс
+                got = hours or (parse(ocr(u)) if card is None else {})
                 if card and not got.get("open") and day == today:
                     unread = unread or p["id"]
                 if got:
                     found = {**got, **found}
                     break
-        if found:
+        if found.get("open") or found.get("closedToday"):
             status = {
                 "open": found.get("open", prev.get("open", "09:00")),
                 "close": found.get("close", prev.get("close", "17:00")),
@@ -196,8 +244,11 @@ def main():
                 "source": f"https://t.me/amirsoy_resort/{p['id']}",
                 "updated": now.strftime("%Y-%m-%dT%H:%M%z"),
             }
+            # часы трасс – со своей датой: строки «ТРАССЫ» на карточке может не быть (21.12.2026), тогда остаются прежние
+            if found.get("trails"):
+                status["trails"] = {**found["trails"], "date": day}
             # кабины, «встали на сегодня», тревога – хозяйство других шагов, не теряем при перезаписи
-            status.update({k: prev[k] for k in ("moving", "movingAt", "stoppedDay", "alertDay") if k in prev})
+            status = {**{k: prev[k] for k in ("trails", "moving", "movingAt", "stoppedDay", "alertDay") if k in prev}, **status}
             os.makedirs(os.path.dirname(OUT), exist_ok=True)
             json.dump(status, open(OUT, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
             print("статус:", status)

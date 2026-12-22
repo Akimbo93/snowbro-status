@@ -1,6 +1,7 @@
 __pycache__/
 *.pyc
 public/data/cams.json
+public/data/slopes.json
 public/data/clouds.json
 public/data/lights.json
 public/data/precip.json

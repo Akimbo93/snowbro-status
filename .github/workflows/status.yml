@@ -5,9 +5,10 @@
 #    карточка-картинка через OCR).
 # 2. Ходят ли кабины гондолы Prima – по камере на верхней станции: после закрытия они ещё какое-то
 #    время спускают людей (28.11 ходили до 18:02 при закрытии в 17:30).
+# 3. Какие трассы и подъёмники открыты и идёт ли сезон – со страницы курорта amirsoy.com/ru/lifts-slopes.
 #
-# Результат – data/status.json прямо на хостинге (FTPS, аккаунт status@snowbro.uz видит только
-# папку public_html/data). Сайт перечитывает его раз в 5 минут. Заливаем, только когда что-то
+# Результат – data/status.json и data/slopes.json прямо на хостинге (FTPS, аккаунт status@snowbro.uz видит только
+# папку public_html/data). Сайт перечитывает их раз в 5 минут. Заливаем, только когда что-то
 # поменялось или пока кабины едут (сайту нужна свежая отметка времени).
 name: Status
 
@@ -30,17 +31,28 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # хостинг не ответил – этот запуск пропускаем целиком: 22.12.2026 вместо живого статуса взялся файл
+      # из репозитория (за 28.11) и залился на сайт. Файл из репозитория – только если на хостинге пусто (404)
       - name: Previous status from the site
+        id: prev
         run: |
-          curl -fsS --max-time 20 https://snowbro.uz/data/status.json -o /tmp/site.json \
-            && python3 -c "import json;json.load(open('/tmp/site.json'))" \
-            && cp /tmp/site.json public/data/status.json \
-            || echo "с сайта не прочитался – начинаем с файла из репозитория"
-          cp public/data/status.json /tmp/prev.json
+          for f in status slopes; do
+            ok=
+            for i in 1 2 3; do
+              code=$(curl -sS --max-time 20 -o /tmp/$f.json -w '%{http_code}' "https://snowbro.uz/data/$f.json?t=$(date +%s)") || code=000
+              [ "$code" = 404 ] && { ok=1; break; }
+              [ "$code" = 200 ] && python3 -m json.tool /tmp/$f.json > /dev/null && { cp /tmp/$f.json public/data/$f.json; ok=1; break; }
+              echo "$f.json: ответ $code, попытка $i"; sleep 15
+            done
+            [ -n "$ok" ] || { echo "::warning::Хостинг не отдал $f.json – запуск пропущен"; exit 0; }
+          done
+          mkdir -p /tmp/prev && cp public/data/*.json /tmp/prev/
+          echo "ok=1" >> "$GITHUB_OUTPUT"
 
       # зеркало пакетов GitHub иногда отвечает пустым списком (10.12.2026 в 17:50 «Unable to locate package») – тогда
       # проверка кабин не шла, и сайт держал «едут» из прошлой проверки; повторяем до трёх раз с паузой
       - name: Install OCR and ffmpeg
+        if: steps.prev.outputs.ok
         run: |
           for i in 1 2 3; do
             sudo apt-get update -qq -o Acquire::Retries=3 && sudo apt-get install -y -qq tesseract-ocr tesseract-ocr-rus ffmpeg && exit 0
@@ -49,42 +61,61 @@ jobs:
           exit 1
 
       - name: Lift hours from the resort channel
+        if: steps.prev.outputs.ok
         env:
           ALERT_FILE: /tmp/status-alert.txt
         run: python3 scripts/fetch-status.py || echo "канал не прочитался – оставляем прежний режим"
 
+      - name: Open trails and lifts from the resort page
+        if: steps.prev.outputs.ok
+        env:
+          ALERT_FILE: /tmp/slopes-alert.txt
+        run: python3 scripts/slopes-status.py || echo "страница не прочиталась – оставляем прежние трассы"
+
       - name: Are the gondola cabins moving
+        if: steps.prev.outputs.ok
         run: python3 scripts/gondola-status.py || echo "камера не ответила"
 
       - name: Upload to snowbro.uz if changed
+        if: steps.prev.outputs.ok
         env:
           FTP_PASSWORD: ${{ secrets.FTP_PASSWORD }}
         run: |
-          # время проверок меняется каждый раз – его не считаем изменением
+          # время проверок меняется каждый раз – его не считаем изменением; трассы раз в 2 часа заливаем и без
+          # изменений: старше суток сайт им не верит
           changed=$(python3 - <<'EOF'
-          import json
-          a = json.load(open("/tmp/prev.json", encoding="utf-8"))
-          b = json.load(open("public/data/status.json", encoding="utf-8"))
-          strip = lambda d: {k: v for k, v in d.items() if k not in ("updated", "movingAt")}
-          print("yes" if strip(a) != strip(b) or b.get("moving") is True else "no")
+          import datetime as dt, json, os
+          def load(path):
+              return json.load(open(path, encoding="utf-8")) if os.path.exists(path) else {}
+          strip = lambda d: {k: v for k, v in d.items() if k not in ("updated", "movingAt", "checked")}
+          for name in ("status.json", "slopes.json"):
+              a, b = load("/tmp/prev/" + name), load("public/data/" + name)
+              when = [dt.datetime.fromisoformat(x["checked"]) for x in (a, b) if x.get("checked")]
+              old = len(when) == 2 and when[1] - when[0] > dt.timedelta(hours=2)
+              if b and (strip(a) != strip(b) or b.get("moving") is True or old):
+                  print(name)
           EOF
           )
-          echo "изменилось: $changed"
-          cat public/data/status.json
-          [ "$changed" = "yes" ] || exit 0
+          echo "изменилось: ${changed:-ничего}"
+          cat public/data/status.json public/data/slopes.json || true
+          [ -n "$changed" ] || exit 0
           umask 077
           printf 'machine server2.ahost.uz login status@snowbro.uz password %s\n' "$FTP_PASSWORD" > /tmp/netrc
-          curl -sS --ssl-reqd --retry 3 --netrc-file /tmp/netrc \
-            -T public/data/status.json ftp://server2.ahost.uz/status.json
+          for f in $changed; do
+            curl -sS --ssl-reqd --retry 3 --netrc-file /tmp/netrc -T public/data/$f ftp://server2.ahost.uz/$f
+          done
           rm -f /tmp/netrc
           echo "залито"
 
-      # сегодняшняя карточка курорта не прочиталась (раз в день) – задание красное, GitHub пишет владельцу
-      - name: Alert if today's card was not read
+      # сегодняшняя карточка или страница трасс не прочиталась (раз в день) – задание красное, GitHub пишет владельцу
+      - name: Alert if the card or the page was not read
         run: |
-          [ -f /tmp/status-alert.txt ] || exit 0
-          echo "::error title=Карточка курорта не прочиталась::$(cat /tmp/status-alert.txt)"
-          exit 1
+          bad=0
+          for f in /tmp/status-alert.txt /tmp/slopes-alert.txt; do
+            [ -f "$f" ] || continue
+            echo "::error title=Данные курорта не прочитались::$(cat "$f")"; bad=1
+          done
+          exit $bad
 
       # GitHub выключает расписание в открытом репозитории, если в нём 60 дней нет коммитов
       # (например, летом, когда курорт не работает). Раз в месяц – пустой коммит, чтобы не уснуло.

@@ -1,0 +1,149 @@
+"""
+Какие трассы и подъёмники Амирсоя открыты – со страницы курорта amirsoy.com/ru/lifts-slopes.
+
+У каждой трассы и подъёмника там статус: open, closed, maintenance (обслуживание), grooming (подготовка)
+и unknown («уточняйте»), отметка, когда его подтвердили, и до какого числа ему верить (сейчас – до конца
+февраля). Это «сезонный» статус: «работает» стоит и ночью. Открыта ли трасса в эту минуту, решает сайт –
+по часам с утренней карточки курорта (status.json, fetch-status.py). Часы подъёмников со страницы
+не берём: там 8:00–16:00, а на карточке и на деле – 09:00–17:00.
+
+Результат – public/data/slopes.json:
+  lifts, trails – id: { status, confirmed }; просроченный или незнакомый статус – unknown, никогда не open;
+  у трассы ещё from / to – её особые часы, если курорт приписал их к статусу;
+  seasonDay – последний день, когда трассы работали (открыта хоть одна или на карточке есть строка «ТРАССЫ»):
+  по нему сайт понимает, идёт ли сезон катания, – один закрытый из-за погоды день сезон не прекращает.
+Страница не прочиталась или разметка поменялась – прежние данные остаются; если им уже полдня, задание краснеет
+(раз в день, письмо владельцу от GitHub).
+Запуск: python3 scripts/slopes-status.py
+"""
+import datetime as dt
+import html
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+DATA = os.path.join(os.path.dirname(HERE), "public", "data")
+OUT = os.path.join(DATA, "slopes.json")
+URL = "https://amirsoy.com/ru/lifts-slopes"
+TZ = dt.timezone(dt.timedelta(hours=5))  # Ташкент
+KNOWN = {"open", "closed", "maintenance", "grooming"}
+
+# название на странице (без кавычек и слов «гондола», «подъёмник») → id на сайте
+LIFTS = {"amirsoy express": "express", "prima": "prima", "chalet express": "chalet", "beginners": "beginners", "тюбинг": "tubing"}
+TRAILS = {"papa": "papa", "charlie": "charlie", "bravo": "bravo", "alfa": "alfa", "alpha": "alfa", "tango": "tango", "oscar": "oscar",
+          "oscar lane a": "oscar-a", "oscar lane b": "oscar-b", "oscar lane c": "oscar-c", "oscar lane d": "oscar-d", "учебный склон": "training"}
+
+
+def name_of(raw: str) -> str:
+    s = html.unescape(re.sub(r"<[^>]+>", "", raw)).lower()
+    q = re.search(r"[«\"“](.+?)[»\"”]", s)
+    return " ".join((q.group(1) if q else s).split())
+
+
+def valid_until(page: str) -> dict:
+    """Срок статуса есть только в данных страницы (в самой таблице его нет): время подтверждения → срок."""
+    data = "".join(json.loads(f'"{m}"') for m in re.findall(r'self\.__next_f\.push\(\[1,"((?:[^"\\]|\\.)*)"\]\)', page))
+    return {m[1]: m[0] for m in re.findall(r'"statusValidUntil":"([^"]+)"[^{}]*\}\],\["\$","time",null,\{"dateTime":"([^"]+)"', data)}
+
+
+def stamp(s: str | None):
+    try:
+        return dt.datetime.fromisoformat((s or "").replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def parse(page: str, now: dt.datetime) -> dict:
+    until = valid_until(page)
+    out = {"lifts": {}, "trails": {}}
+    for row in re.findall(r"<tr\b.*?</tr>", page, re.S):
+        title = re.search(r"<h3[^>]*>(.*?)</h3>", row, re.S)
+        badge = re.search(r'data-operational-status="([^"]*)"', row)
+        if not title or not badge:
+            continue
+        name = name_of(title.group(1))
+        kind, key = ("lifts", LIFTS[name]) if name in LIFTS else ("trails", TRAILS.get(name))
+        if not key:
+            print(f"новое название на странице: {name!r} – добавьте в scripts/slopes-status.py и на сайт", file=sys.stderr)
+            continue
+        seen = re.search(r'<time dateTime="([^"]+)"', row, re.I)
+        at = seen.group(1) if seen else None
+        end = stamp(until.get(at))
+        status = badge.group(1) if badge.group(1) in KNOWN and end and end > now else "unknown"
+        item = {"status": status}
+        seen_at = stamp(at) and stamp(at).astimezone(TZ)
+        if seen_at:
+            item["confirmed"] = seen_at.strftime("%Y-%m-%dT%H:%M%z")
+        hours = window(row, status) if kind == "trails" and status in ("open", "closed") else {}
+        # «закрыта до 12:00» – только про день, когда это написали: дальше просто закрыта
+        if hours and (status == "open" or seen_at and seen_at.date() == now.date()):
+            item.update(status="open", **hours)
+        out[kind][key] = item
+    return out
+
+
+T = r"([01]?\d|2[0-3])[:.]([0-5]\d)"
+
+
+def window(row: str, status: str) -> dict:
+    """Особые часы одной трассы, если курорт приписал их к статусу: «до 14:00», «с 12:00», «10:00–14:00».
+
+    У открытой «до» – когда закроется, «с» – когда откроется; у закрытой наоборот («закрыта до 12:00»).
+    22.12.2026 таких приписок на странице не было – обычные часы трасс берутся с утренней карточки.
+    """
+    cells = re.findall(r"<td\b[^>]*(?:statusCell|hoursCell)[^>]*>(.*?)</td>", row, re.S)
+    text = html.unescape(re.sub(r"<[^>]+>", " ", re.sub(r"<time\b.*?</time>", " ", " ".join(cells), flags=re.S)))
+    hm = lambda h, m: f"{int(h):02d}:{m}"
+    pair = re.search(T + r"\s*[-–\u2014]\s*" + T, text)
+    if pair:
+        a, b = hm(*pair.groups()[:2]), hm(*pair.groups()[2:])
+        return {"from": a, "to": b} if a < b and status == "open" else {}
+    keys = {"до": "to", "с": "from"} if status == "open" else {"до": "from", "с": "to"}
+    return {keys[w.lower()]: hm(h, m) for w, h, m in re.findall(r"\b(до|с)\s+" + T, text, re.I)}
+
+
+def load(name: str) -> dict:
+    path = os.path.join(DATA, name)
+    return json.load(open(path, encoding="utf-8")) if os.path.exists(path) else {}
+
+
+def save(data: dict):
+    with open(OUT, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=1)
+
+
+def fail(prev: dict, now: dt.datetime, msg: str):
+    """Разовый сбой пропускаем. Данные старше полудня – тревога, одна в день (сутки – и сайт им уже не верит)."""
+    last, today = stamp(prev.get("checked")), now.strftime("%Y-%m-%d")
+    if (not last or now - last > dt.timedelta(hours=12)) and prev.get("alertDay") != today:
+        save({**prev, "alertDay": today})
+        with open(os.environ.get("ALERT_FILE", os.path.join(tempfile.gettempdir(), "slopes-alert.txt")), "w", encoding="utf-8") as f:
+            f.write(f"{msg} Страница: {URL}, на сайте данные от {prev.get('checked', '?')}.")
+    sys.exit(msg)
+
+
+def main():
+    sys.stdout.reconfigure(encoding="utf-8")
+    now = dt.datetime.now(TZ)
+    prev = load("slopes.json")
+    r = subprocess.run(["curl", "-sS", "-L", "--fail", "--compressed", "--max-time", "40", "--retry", "2", "-A", "Mozilla/5.0 (compatible; snowbro-status)", URL],
+                       capture_output=True)
+    if r.returncode:
+        fail(prev, now, "Страница трасс курорта не открылась: " + r.stderr.decode(errors="replace").strip())
+    got = parse(r.stdout.decode("utf-8", errors="replace"), now)
+    if not got["trails"] or not got["lifts"]:
+        fail(prev, now, "На странице курорта не нашлись трассы или подъёмники – поменялась разметка?")
+    days = [prev.get("seasonDay"), (load("status.json").get("trails") or {}).get("date")]
+    if any(t["status"] == "open" for t in got["trails"].values()):
+        days.append(now.strftime("%Y-%m-%d"))
+    out = {"checked": now.strftime("%Y-%m-%dT%H:%M%z"), "seasonDay": max((d for d in days if d), default=None), **got}
+    save(out)
+    print(json.dumps(out, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()
