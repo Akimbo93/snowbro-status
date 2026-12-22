@@ -44,7 +44,7 @@ lib/weather.ts) – только по замерам в ИК-режиме кам
 Камера низины (Нижнее плато, H.264) отдаёт HLS пустым – пока только вершина.
 
 Результат: public/data/precip.json – { updated, cams: { devId: { name, m, p, x, m24, c, lum, n, dup, col } или { name, off } },
-log – замеры за 7 дней (раз в 10 минут): { at, s / n / r: [m, p, x, m24, c, lum, col] или null } }. Историю берём из прошлого
+log – замеры за 7 дней (раз в 10 минут): { at, s / n: [m, p, x, m24, c, lum, col] или null } }. Историю берём из прошлого
 файла на сайте (задание в GitHub Actions ничего не хранит между запусками), мимо кэша хостинга.
 Нужны ffmpeg и numpy (в GitHub Actions – пакеты imageio-ffmpeg и numpy, см. cams.yml).
 Запуск: python3 scripts/precip-status.py
@@ -75,7 +75,6 @@ CELL = 8
 CAMS = {
     "b65cb31c58e44e308d6807c45db86520": ("Вершина Юг", "s"),
     "7c8231e409fe4d5f9450384993720b5e": ("Вершина Север", "n"),
-    "596eb07e695d415ea677aab3fb1581cd": ("Ресторан 2290", "r"),
 }
 KEEP = 7 * 24 * 6  # 7 дней по замеру в 10 минут
 CW, CH = 88, 72  # кадр для замера цветности

@@ -31,8 +31,8 @@ TZ = dt.timezone(dt.timedelta(hours=5))  # Ташкент
 CAMS = {
     "b65cb31c58e44e308d6807c45db86520": "Вершина Юг",
     "7c8231e409fe4d5f9450384993720b5e": "Вершина Север",
-    "596eb07e695d415ea677aab3fb1581cd": "Ресторан 2290",
     "3d01802be4b544c8b4e64aea00e76e6e": "Нижнее плато",
+    "33a001ac70d14dd98c1b14d2fb0d20cb": "Парковка",
 }
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36"}
 
