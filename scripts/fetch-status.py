@@ -40,6 +40,16 @@ LIFT_RU = r"(?:канатн\w+\s+дорог\w+|подъ[её]мник\w*|гон�
 LIFT_UZ = r"(?:kanat\w*|ko\W?targ\W?ich\w*|gondol\w*)"
 CLOSED = re.compile(LIFT_RU + r"[^.\n]{0,40}(?:не\s+работа\w+|закрыт\w*|приостановлен\w*)|"
                     + LIFT_UZ + r"[^.\n]{0,40}(?:i[sş]h?lamay\w*|yopiq|to\W?xtatil\w*)", re.I)
+# вечернее катание – отдельный пост в тот же день (23.12.2026, 17:45: «Сегодня трасса Oscar открыта для вечерних катаний
+# с 18:00 до 22:00», по-узбекски «keçki uçiş uçun soat 18:00 dan 22:00 gaça»). Действует только на день поста
+NIGHT = re.compile(r"(?:вечерн|ночн)\w*\s+катан|ke(?:ch|ç)k?i\w*\s+u(?:ch|ç)", re.I)
+NIGHT_OFF = re.compile(r"(?:вечерн|ночн)\w*\s+катан[^.\n]{0,60}(?:отмен|не\s+(?:состо|буд|работа|провод))", re.I)
+NIGHT_RANGE = re.compile(r"(?<![\d:])(1[6-9]|2[0-3])[:.]([0-5]\d)\s*(?:[-–\u2014]|до|dan)\s*(1[6-9]|2[0-3])[:.]([0-5]\d)(?!\d)", re.I)
+TODAY = re.compile(r"сегодня|bugun", re.I)
+# раньше этого часа начинается день, позже – вечернее катание: его часы за режим дня не берём
+EVENING = "16:00"
+# освещены только трассы Oscar: Oscar Lane A…D → id трассы на сайте oscar-a…oscar-d
+LANE, OSCAR = re.compile(r"oscar\s+lane\s+([a-d])\b", re.I), re.compile(r"oscar|оскар", re.I)
 
 
 def get(url: str, path: str | None = None) -> bytes:
@@ -148,7 +158,7 @@ def row_hours(src: str, y: float):
                 m = HOURS.search(text)
                 if m:
                     a, b = f"{m.group(1)}:{m.group(2)}", f"{m.group(3)}:{m.group(4)}"
-                    if a < b:
+                    if a < b and a < EVENING:
                         return a, b
     return None
 
@@ -189,14 +199,31 @@ def card_hours(url: str):
 
 def parse(text: str):
     found = {}
-    m = RANGE.search(text) if KEYWORD.search(text) else None
-    if m:
+    for m in RANGE.finditer(text) if KEYWORD.search(text) else ():
         a, b = f"{int(m.group(1)):02d}:{m.group(2)}", f"{int(m.group(3)):02d}:{m.group(4)}"
-        if a < b:
-            found["open"], found["close"] = a, b
+        if a < EVENING:
+            if a < b:
+                found["open"], found["close"] = a, b
+            break
     if CLOSED.search(text):
         found["closedToday"] = True
     return found
+
+
+def night_ride(text: str):
+    """Вечернее катание из текста поста: часы и трассы; {} – отменили; None – пост не о нём."""
+    if not NIGHT.search(text):
+        return None
+    if NIGHT_OFF.search(text):
+        return {}
+    m = NIGHT_RANGE.search(text)
+    if not m or not TODAY.search(text):
+        return None
+    a, b = f"{m.group(1)}:{m.group(2)}", f"{m.group(3)}:{m.group(4)}"
+    if a >= b:
+        return None
+    lanes = ["oscar-" + x.lower() for x in LANE.findall(text)]
+    return {"open": a, "close": b, "trails": sorted({*lanes, *(["oscar"] if OSCAR.search(LANE.sub("", text)) else [])})}
 
 
 def alert(msg: str):
@@ -208,14 +235,23 @@ def alert(msg: str):
 
 def main():
     sys.stdout.reconfigure(encoding="utf-8")
-    page = get(CHANNEL).decode("utf-8", errors="replace")
     now = dt.datetime.now(TZ)
     today = now.strftime("%Y-%m-%d")
     prev = json.load(open(OUT, encoding="utf-8")) if os.path.exists(OUT) else {}
+    feed = posts(get(CHANNEL).decode("utf-8", errors="replace"))
+    # вечернее катание – своим полем: пост о нём новее утренней карточки, но режим дня не меняет
+    nights = (night_ride(p["text"]) for p in feed if p["time"].astimezone(TZ).strftime("%Y-%m-%d") == today)
+    night = next((n for n in nights if n is not None), None)
+    if night is not None:
+        prev["night"] = {**night, "date": today}
+        if not night:
+            del prev["night"]
+        json.dump(prev, open(OUT, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+        print("вечернее катание:", night or "отменено")
     m = re.search(r"/(\d+)$", prev.get("source", ""))
     prev_id = int(m.group(1)) if m else 0
     unread = None  # сегодняшняя карточка, которую не прочитали
-    for p in posts(page):
+    for p in feed:
         if now - p["time"] > dt.timedelta(days=3):
             break
         # посты идут от новых к старым: дошли до того, по которому уже стоит статус, – новее ничего
@@ -248,7 +284,7 @@ def main():
             if found.get("trails"):
                 status["trails"] = {**found["trails"], "date": day}
             # кабины, «встали на сегодня», тревога – хозяйство других шагов, не теряем при перезаписи
-            status = {**{k: prev[k] for k in ("trails", "moving", "movingAt", "stoppedDay", "alertDay") if k in prev}, **status}
+            status = {**{k: prev[k] for k in ("trails", "moving", "movingAt", "stoppedDay", "alertDay", "night") if k in prev}, **status}
             os.makedirs(os.path.dirname(OUT), exist_ok=True)
             json.dump(status, open(OUT, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
             print("статус:", status)
