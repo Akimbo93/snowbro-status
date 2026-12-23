@@ -15,10 +15,14 @@ status 1 – поток включён, плеер его показывает; 
 Ещё – в каком формате камера передаёт видео (hevc: { devId: true/false }): H.265 в MPEG-TS iPhone
 в браузере не показывает, сайт тогда даёт последний кадр. Узнаём по первому кусочку HLS-потока: в таблице
 потоков MPEG-TS тип 0x24 – H.265, 0x1B – H.264. Перейдёт камера на H.264 – на iPhone само появится видео.
+
+Камеры Бельдерсоя (с 23.12.2026) идут через ipcamlive: своя проверка (ipcam_state), ключ – имя камеры там (alias).
 """
 import datetime as dt
 import json
 import os
+import re
+import time
 import urllib.request
 
 from hls import segments, stalled
@@ -33,6 +37,11 @@ CAMS = {
     "7c8231e409fe4d5f9450384993720b5e": "Вершина Север",
     "3d01802be4b544c8b4e64aea00e76e6e": "Нижнее плато",
     "33a001ac70d14dd98c1b14d2fb0d20cb": "Парковка",
+}
+# камеры Бельдерсоя: alias в ipcamlive
+IPCAM = {
+    "6b2894a787b23": "Бельдерсой, трасса",
+    "6b28933546f12": "Бельдерсой, верхняя станция",
 }
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36"}
 
@@ -100,6 +109,26 @@ def state(dev: str) -> str:
         return "unknown"
 
 
+def ipcam_state(alias: str) -> str:
+    """Камера ipcamlive: поток включён и список кусков HLS растёт (застыл – "offline", как у ipeye)."""
+    try:
+        d = json.loads(get(f"https://ipcamlive.com/player/getcamerastreamstate.php?alias={alias}", 20))["details"]
+        if d.get("streamavailable") != "1":
+            return "offline"
+        url = re.sub("^http:", "https:", d["address"]) + f"streams/{d['streamid']}/stream.m3u8"
+        seq = lambda: re.search(rb"MEDIA-SEQUENCE:(\d+)", get(url, 20)).group(1)  # noqa: E731
+        first = seq()
+        for _ in range(4):
+            time.sleep(4)
+            if seq() != first:
+                return "online"
+        print(alias, "поток застыл")
+        return "offline"
+    except Exception as e:  # noqa: BLE001 – не ответил: статус неизвестен, сайт проверит сам
+        print(alias, "ошибка:", e)
+        return "unknown"
+
+
 SERVER: dict[str, str] = {}
 
 
@@ -113,6 +142,9 @@ def main():
         if h is not None:
             hevc[dev] = h
         print(f"{CAMS[dev]}: {st}" + (" (поток застыл)" if frozen else "") + ("" if h is None else f", {'H.265' if h else 'H.264'}"))
+    for alias, name in IPCAM.items():
+        cams[alias] = ipcam_state(alias)
+        print(f"{name}: {cams[alias]}")
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
     with open(OUT, "w", encoding="utf-8") as f:
         json.dump({"updated": dt.datetime.now(TZ).strftime("%Y-%m-%dT%H:%M%z"), "cams": cams, "hevc": hevc}, f, ensure_ascii=False, indent=2)
