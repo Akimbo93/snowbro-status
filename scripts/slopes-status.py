@@ -10,6 +10,9 @@
 Результат – public/data/slopes.json:
   lifts, trails – id: { status, confirmed }; просроченный или незнакомый статус – unknown, никогда не open;
   у трассы ещё from / to – её особые часы, если курорт приписал их к статусу;
+  Список «сегодня открыты» с карточки трасс (trails.list в status.json, fetch-status.py) важнее отметок страницы: те
+  не меняются неделями. Он действует только в свой день; трассы нет в списке – closed; part: upper или lower – открыта
+  одна часть, до промежуточной станции или от неё. Отметку на странице поменяли позже карточки – верим странице;
   seasonDay – последний день, когда трассы работали (открыта хоть одна или на карточке есть строка «ТРАССЫ»):
   по нему сайт понимает, идёт ли сезон катания, – один закрытый из-за погоды день сезон не прекращает.
 Страница не прочиталась или разметка поменялась – прежние данные остаются; если им уже полдня, задание краснеет
@@ -106,6 +109,23 @@ def window(row: str, status: str) -> dict:
     return {keys[w.lower()]: hm(h, m) for w, h, m in re.findall(r"\b(до|с)\s+" + T, text, re.I)}
 
 
+def with_card(trails: dict, card: dict, now: dt.datetime) -> dict:
+    """Отметки трасс с учётом сегодняшней карточки «Сегодня открыты»."""
+    names, at = card.get("list"), stamp(card.get("at"))
+    if not names or not at or card.get("date") != now.strftime("%Y-%m-%d"):
+        return trails
+    out = {}
+    for key in sorted({*TRAILS.values()}):
+        page = trails.get(key, {})
+        seen = stamp(page.get("confirmed"))
+        if seen and seen > at:
+            out[key] = page
+            continue
+        part = names.get(key)
+        out[key] = {"status": "open" if part else "closed", "confirmed": card["at"], **({"part": part} if part in ("upper", "lower") else {})}
+    return out
+
+
 def load(name: str) -> dict:
     path = os.path.join(DATA, name)
     return json.load(open(path, encoding="utf-8")) if os.path.exists(path) else {}
@@ -137,7 +157,9 @@ def main():
     got = parse(r.stdout.decode("utf-8", errors="replace"), now)
     if not got["trails"] or not got["lifts"]:
         fail(prev, now, "На странице курорта не нашлись трассы или подъёмники – поменялась разметка?")
-    days = [prev.get("seasonDay"), (load("status.json").get("trails") or {}).get("date")]
+    card = load("status.json").get("trails") or {}
+    got["trails"] = with_card(got["trails"], card, now)
+    days = [prev.get("seasonDay"), card.get("date")]
     if any(t["status"] == "open" for t in got["trails"].values()):
         days.append(now.strftime("%Y-%m-%d"))
     out = {"checked": now.strftime("%Y-%m-%dT%H:%M%z"), "seasonDay": max((d for d in days if d), default=None), **got}

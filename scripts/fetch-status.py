@@ -158,6 +158,77 @@ def trails_hours(src: str):
     return None
 
 
+# список на карточке трасс (доли ширины и высоты): слева от него кружки, справа лыжник, ниже – часы
+LIST = (0.17, 0.51, 0.28, 0.56)
+# как трасса названа на карточке → id на сайте; у «Оскар A…D» буква бывает и кириллической
+NAMES = (("alfa", "альфа|al(?:f|ph)a"), ("bravo", "браво|bravo"), ("papa", "папа|papa"), ("tango", "танго|tango"),
+         ("charlie", "чарли|charlie"), ("training", r"учебн\w+(?:\s+склон)?"), ("oscar", "оскар|oscar"))
+LETTER = {**dict.fromkeys("aа", "a"), **dict.fromkeys("bвб", "b"), **dict.fromkeys("cс", "c"), **dict.fromkeys("dдoо0", "d")}
+
+
+def trail_row(text: str):
+    """Строка списка → (id трассы, какая часть открыта: all, upper, lower); None – не поняли."""
+    s = " ".join(re.sub(r"[^\w\s]", " ", text.lower()).split())
+    for key, name in NAMES:
+        m = re.match(rf"(?:{name})\b\s*(.*)$", s)
+        if not m:
+            continue
+        rest = re.sub(r"^(?:lane|лейн)\s+", "", m.group(1)) if key == "oscar" else m.group(1)
+        if key == "oscar" and rest[:2].strip() in LETTER:
+            key, rest = "oscar-" + LETTER[rest[0]], rest[1:].strip()
+        # «до промежутка» – от вершины до промежуточной станции
+        part = "all" if not rest else "upper" if re.match(r"до\s+промеж", rest) else "lower" if re.match(r"(?:от|с)\s+промеж", rest) else None
+        return part and (key, part)
+    return None
+
+
+def trails_list(src: str):
+    """Открытые трассы с карточки трасс: id → all, upper или lower. None – прочитали не уверенно.
+
+    Трассу, которой в списке нет, сайт покажет закрытой, поэтому пропущенная строка хуже непрочитанной карточки. Читаем
+    девятью способами; чтение годится, если все строки понятны, трассы не повторяются (потерялась буква у «Оскар D» – выйдет
+    второй «Оскар») и между строками нет пустого места. Верим явному большинству годных чтений.
+    """
+    votes, sure_d = [], False
+    for prep in (*PREP, "format=gray,lutyuv=y='if(lt(val,170),0,255)'"):
+        for psm in ("6", "4", "11"):
+            words, w, h = [], 1, 1
+            for line in read_box(src, *LIST, 3, prep, "-l", "rus+eng", "--psm", psm, "tsv").splitlines()[1:]:
+                c = line.split("\t")
+                if c[0] == "1":
+                    w, h = int(c[8]), int(c[9])
+                elif len(c) == 12 and c[11].strip():
+                    x, y, dx, dy = (int(v) for v in c[6:10])
+                    words.append(((y + dy / 2) / h, x / w, (x + dx) / w, c[11]))
+            rows = []  # слова одной строки – на одной высоте
+            for word in sorted(words):
+                if rows and word[0] - rows[-1][0][0] < 0.035:
+                    rows[-1].append(word)
+                else:
+                    rows.append([word])
+            found = []
+            for row in rows:
+                text, end = "", None
+                for _, x, x2, word in sorted(row, key=lambda r: r[1]):
+                    # символ вдали от названия – не текст, а лыжник и тени на снегу
+                    if end is not None and x - end > 0.07:
+                        break
+                    text, end = f"{text} {word}", x2
+                if re.search(r"[^\W\d_]{3}", text) and not KEYWORD.search(text):
+                    found.append((row[0][0], trail_row(text)))
+                    sure_d = sure_d or bool(re.search(r"(?:оскар|oscar)\s+(?:lane\s+)?[dд]\b", text, re.I))
+            gaps = sorted(b[0] - a[0] for a, b in zip(found, found[1:]))
+            got = dict(t for _, t in found if t)
+            if got and len(got) == len(found) and not (gaps and gaps[-1] > 1.5 * gaps[len(gaps) // 2]):
+                votes.append(got)
+    best = max(votes, key=votes.count, default=None)
+    n = votes.count(best)
+    # «О» вместо «D» принимаем, только если хоть раз буква прочиталась как D
+    if n < 2 or n < 2 * (len(votes) - n) or ("oscar-d" in best and not sure_d):
+        return None
+    return best
+
+
 def day_hours(text: str):
     """Дневные часы из распознанного текста."""
     m = HOURS.search(text)
@@ -219,9 +290,11 @@ def card_hours(url: str):
             return {}, None
         kind, found = card_kind(src), {}
         if kind == "trails":
-            hours = trails_hours(src)
-            print(f"карточка трасс: {hours}")
-            return ({"trails": {"open": hours[0], "close": hours[1]}} if hours else {}), "trails"
+            hours, names = trails_hours(src), trails_list(src)
+            print(f"карточка трасс: {hours}, {names}")
+            if hours:
+                found["trails"] = {"open": hours[0], "close": hours[1], **({"list": names} if names else {})}
+            return found, "trails"
         rows = label_rows(src)
         for who, y in rows.items():
             hours = row_hours(src, y)
@@ -297,6 +370,7 @@ def main():
     lifts = None  # день, за который нашёлся режим подъёмников
     trails = None  # часы трасс с датой: бывают строкой на карточке погоды и отдельной карточкой, до или после неё
     unread = None  # сегодняшняя карточка, которую не прочитали
+    unlisted = None  # сегодняшняя карточка трасс, с которой не прочитали список или часы
     for p in feed:
         if now - p["time"] > dt.timedelta(days=3):
             break
@@ -307,7 +381,7 @@ def main():
         day = p["time"].astimezone(TZ).strftime("%Y-%m-%d")
         # режим есть – досматриваем только его день (вдруг там карточка трасс). Сегодняшнюю карточку не прочитали –
         # остальные посты за сегодня смотрим, а на вчерашний не откатываемся: сайт по дате покажет, что режима ещё нет
-        if (lifts and (trails or day != lifts)) or (unread and day != today):
+        if (lifts and ((trails and "list" in trails) or day != lifts)) or (unread and day != today):
             break
         found = {} if lifts else parse(p["text"])
         if not found.get("open"):
@@ -319,11 +393,15 @@ def main():
                     got = parse(ocr(u))
                 if kind == "day" and not got and not lifts and day == today:
                     unread = unread or p["id"]
+                if kind == "trails" and "list" not in got.get("trails", {}) and day == today:
+                    unlisted = unlisted or p["id"]
                 # карточки погоды и трасс могут прийти альбомом: смотрим обе
                 found = {**got, **found}
         # часы трасс – со своей датой: у курорта они бывают не каждый день (21.12.2026), тогда остаются прежние
-        if found.get("trails") and not trails and day >= prev.get("trails", {}).get("date", ""):
-            trails = {**found["trails"], "date": day}
+        # часы и список бывают на разных карточках одного дня; at – когда курорт дал список (slopes-status.py)
+        if found.get("trails") and day >= (trails or prev.get("trails", {})).get("date", ""):
+            at = {"at": p["time"].astimezone(TZ).strftime("%Y-%m-%dT%H:%M%z")} if "list" in found["trails"] else {}
+            trails = {**found["trails"], "date": day, **at, **(trails or {})}
         if not lifts and (found.get("open") or found.get("closedToday")):
             lifts = day
             status.update(
@@ -335,11 +413,19 @@ def main():
                 updated=now.strftime("%Y-%m-%dT%H:%M%z"),
             )
     if trails:
-        status["trails"] = trails
+        old = prev.get("trails", {})
+        status["trails"] = {**(old if old.get("date") == trails["date"] else {}), **trails}
+    problems = []
     if unread and prev.get("alertDay") != today:
         status["alertDay"] = today
-        alert(f"Сегодняшняя карточка курорта не прочиталась: https://t.me/amirsoy_resort/{unread} – "
-              f"на сайте режим за {status.get('date', '?')}. Проверьте вырез часов в scripts/fetch-status.py.")
+        problems.append(f"Сегодняшняя карточка курорта не прочиталась: https://t.me/amirsoy_resort/{unread} – "
+                        f"на сайте режим за {status.get('date', '?')}. Проверьте вырез часов в scripts/fetch-status.py.")
+    if unlisted and prev.get("listAlertDay") != today:
+        status["listAlertDay"] = today
+        problems.append(f"Список трасс с карточки не прочитался: https://t.me/amirsoy_resort/{unlisted} – "
+                        "на сайте отметки со страницы курорта. Проверьте trails_list в scripts/fetch-status.py.")
+    if problems:
+        alert(" ".join(problems))
     if not lifts:
         print(f"новее поста {prev_id} режима работы нет", file=sys.stderr)
     if status != prev:
