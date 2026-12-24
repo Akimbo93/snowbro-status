@@ -158,8 +158,11 @@ def trails_hours(src: str):
     return None
 
 
-# список на карточке трасс (доли ширины и высоты): слева от него кружки, справа лыжник, ниже – часы
-LIST = (0.17, 0.51, 0.28, 0.56)
+# список на карточке трасс (доли ширины и высоты): слева от него кружки, справа лыжник. По высоте – с запасом, от
+# заголовка до часов под списком: открыты все 11 трасс – последняя строка ниже, чем в день с десятью
+LIST = (0.17, 0.51, 0.245, 0.685)
+# заголовок и часы – не строки списка
+NOT_ROW = re.compile(KEYWORD.pattern + r"|горнолыж|сегодня|ратрач", re.I)
 # как трасса названа на карточке → id на сайте; у «Оскар A…D» буква бывает и кириллической
 NAMES = (("alfa", "альфа|al(?:f|ph)a"), ("bravo", "браво|bravo"), ("papa", "папа|papa"), ("tango", "танго|tango"),
          ("charlie", "чарли|charlie"), ("training", r"учебн\w+(?:\s+склон)?"), ("oscar", "оскар|oscar"))
@@ -187,7 +190,7 @@ def trails_list(src: str):
 
     Трассу, которой в списке нет, сайт покажет закрытой, поэтому пропущенная строка хуже непрочитанной карточки. Читаем
     девятью способами; чтение годится, если все строки понятны, трассы не повторяются (потерялась буква у «Оскар D» – выйдет
-    второй «Оскар») и между строками нет пустого места. Верим явному большинству годных чтений.
+    второй «Оскар»), между строками нет пустого места, а крайние не прижаты к краю выреза (соседнюю могло срезать). Верим явному большинству годных чтений.
     """
     votes, sure_d = [], False
     for prep in (*PREP, "format=gray,lutyuv=y='if(lt(val,170),0,255)'"):
@@ -199,10 +202,10 @@ def trails_list(src: str):
                     w, h = int(c[8]), int(c[9])
                 elif len(c) == 12 and c[11].strip():
                     x, y, dx, dy = (int(v) for v in c[6:10])
-                    words.append(((y + dy / 2) / h, x / w, (x + dx) / w, c[11]))
+                    words.append((LIST[2] + (y + dy / 2) / h * LIST[3], x / w, (x + dx) / w, c[11]))
             rows = []  # слова одной строки – на одной высоте
             for word in sorted(words):
-                if rows and word[0] - rows[-1][0][0] < 0.035:
+                if rows and word[0] - rows[-1][0][0] < 0.02:
                     rows[-1].append(word)
                 else:
                     rows.append([word])
@@ -212,14 +215,17 @@ def trails_list(src: str):
                 for _, x, x2, word in sorted(row, key=lambda r: r[1]):
                     # символ вдали от названия – не текст, а лыжник и тени на снегу
                     if end is not None and x - end > 0.07:
+                        # а название трассы там – второй столбец: такую карточку читать не умеем
+                        text += " + " + word if any(re.match(name, word, re.I) for _, name in NAMES) else ""
                         break
                     text, end = f"{text} {word}", x2
-                if re.search(r"[^\W\d_]{3}", text) and not KEYWORD.search(text):
+                if re.search(r"[^\W\d_]{3}", text) and not NOT_ROW.search(text):
                     found.append((row[0][0], trail_row(text)))
                     sure_d = sure_d or bool(re.search(r"(?:оскар|oscar)\s+(?:lane\s+)?[dд]\b", text, re.I))
             gaps = sorted(b[0] - a[0] for a, b in zip(found, found[1:]))
             got = dict(t for _, t in found if t)
-            if got and len(got) == len(found) and not (gaps and gaps[-1] > 1.5 * gaps[len(gaps) // 2]):
+            edge = found and (found[0][0] - LIST[2] < 0.025 or LIST[2] + LIST[3] - found[-1][0] < 0.025)
+            if got and len(got) == len(found) and not edge and not (gaps and gaps[-1] > 1.5 * gaps[len(gaps) // 2]):
                 votes.append(got)
     best = max(votes, key=votes.count, default=None)
     n = votes.count(best)
