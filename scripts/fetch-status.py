@@ -66,6 +66,8 @@ def posts(page: str):
     """Посты канала: номер, время, текст, картинки (от новых к старым)."""
     out = []
     for blk in page.split('<div class="tgme_widget_message_wrap')[1:]:
+        # ответ на другой пост начинается с цитаты: её текст и миниатюра – не этого поста (24.12.2026)
+        blk = re.sub(r'<a class="tgme_widget_message_reply\b.*?</a>', "", blk, flags=re.S)
         m = re.search(r'data-post="[^/]+/(\d+)"', blk)
         t = re.search(r'<time datetime="([^"]+)"', blk)
         if not m or not t:
@@ -104,6 +106,10 @@ LABELS, TIMES = (0.27, 0.27), (0.62, 0.24)
 ROW = 0.055  # высота строки с часами
 # чьи часы: подпись плашки. Без подписи часы не берём: перепутать подъёмники с трассами хуже, чем не прочитать
 LABEL = {"lifts": re.compile(r"РЕЖИМ|РАБОТ|VAQT|VAOT", re.I), "trails": re.compile(r"ТРАСС|TRASS", re.I)}
+# заголовок карточки: чья она. С 24.12.2026 сразу за карточкой погоды курорт кладёт вторую, «ГОРНОЛЫЖНЫЕ ТРАССЫ.
+# СЕГОДНЯ ОТКРЫТЫ И РАТРАЧЕНЫ», и внизу неё «РЕЖИМ РАБОТЫ: 09:00 - 16:00» – это часы трасс, не подъёмников
+HEAD = (0.05, 0.22)
+TRAILS_CARD, DAY_CARD = re.compile(r"ТРАСС|РАТРАЧ", re.I), re.compile(r"ПОГОД|[HН][AА]V[OО]", re.I)
 # как готовим вырез: просто серый и двухцветный (тёмные цифры на светлом стекле; при белом снеге
 # за стеклом серый вырез почти без контраста)
 PREP = ("format=gray", "format=gray,lutyuv=y='if(lt(val,120),0,255)'")
@@ -127,6 +133,39 @@ def read_box(src: str, x: float, w: float, y: float, h: float, zoom: int, prep: 
                     f"crop=iw*{w}:ih*{h:.4f}:iw*{x}:ih*{y:.4f},scale=iw*{zoom}:-1,{prep}", crop], check=True)
     r = subprocess.run(["tesseract", crop, "stdout", *args], capture_output=True)
     return r.stdout.decode(errors="replace")
+
+
+def card_kind(src: str):
+    """Чья карточка – по заголовку: trails (список открытых трасс), day (погода и режим работы), None – не поняли."""
+    for prep in (*PREP, "format=gray,lutyuv=y='if(gt(val,215),0,255)'"):  # белые буквы на снегу – третьим способом
+        for psm in ("6", "11"):
+            text = read_box(src, 0.1, 0.8, *HEAD, 2, prep, "-l", "rus+eng", "--psm", psm)
+            if DAY_CARD.search(text):
+                return "day"
+            if TRAILS_CARD.search(text):
+                return "trails"
+    return None
+
+
+def trails_hours(src: str):
+    """Часы с карточки трасс: подпись и часы там одной строкой посередине."""
+    for prep in PREP:
+        for psm in ("6", "11"):
+            text = read_box(src, 0.1, 0.8, *BAND, 3, prep, "-l", "rus+eng", "--psm", psm)
+            hours = day_hours(re.sub(r"[–\u2014]", "-", text))
+            if hours:
+                return hours
+    return None
+
+
+def day_hours(text: str):
+    """Дневные часы из распознанного текста."""
+    m = HOURS.search(text)
+    if m:
+        a, b = f"{m.group(1)}:{m.group(2)}", f"{m.group(3)}:{m.group(4)}"
+        if a < b and a < EVENING:
+            return a, b
+    return None
 
 
 def label_rows(src: str) -> dict:
@@ -155,11 +194,9 @@ def row_hours(src: str, y: float):
             for psm in ("7", "6"):
                 text = " ".join(read_box(src, *TIMES, y + dy - ROW / 2, ROW, 4, prep, "--psm", psm, "-c",
                                          "tessedit_char_whitelist=0123456789:-").split())
-                m = HOURS.search(text)
-                if m:
-                    a, b = f"{m.group(1)}:{m.group(2)}", f"{m.group(3)}:{m.group(4)}"
-                    if a < b and a < EVENING:
-                        return a, b
+                hours = day_hours(text)
+                if hours:
+                    return hours
     return None
 
 
@@ -170,18 +207,22 @@ def card_hours(url: str):
     Плашки стоят на разной высоте: с 17.12.2026 к подъёмникам добавилась строка «ТРАССЫ» (бывает не каждый
     день), всё сдвинулось вверх, и вырез на постоянном месте попадал между плашками – 22.12 карточка не
     прочиталась. Теперь сначала ищем подписи, потом читаем часы на той же высоте.
-    Возвращает (часы или None, карточка ли это): True – карточка, False – другая картинка 4:5 (афиша),
-    None – не 4:5, её можно распознать целиком.
+    Возвращает (часы, что за картинка): day – карточка погоды и режима работы, trails – карточка трасс (у неё
+    только trails), other – другая картинка 4:5 (афиша), None – не 4:5, её можно распознать целиком.
     """
     if not (shutil.which("tesseract") and shutil.which("ffmpeg") and shutil.which("ffprobe")):
-        return None, None
+        return {}, None
     with tempfile.TemporaryDirectory() as d:
         src = os.path.join(d, "card.jpg")
         get(url, src)
         if not is_card(src):
-            return None, None
+            return {}, None
+        kind, found = card_kind(src), {}
+        if kind == "trails":
+            hours = trails_hours(src)
+            print(f"карточка трасс: {hours}")
+            return ({"trails": {"open": hours[0], "close": hours[1]}} if hours else {}), "trails"
         rows = label_rows(src)
-        found = {}
         for who, y in rows.items():
             hours = row_hours(src, y)
             print(f"карточка: {who} на {y:.3f} – {hours}")
@@ -189,12 +230,14 @@ def card_hours(url: str):
                 found["open"], found["close"] = hours
             elif hours:
                 found["trails"] = {"open": hours[0], "close": hours[1]}
-    # без часов подъёмников карточка не прочитана: часы одних трасс за режим дня не выдаём
-    if found.get("open"):
-        return found, True
+    # без часов подъёмников карточка не прочитана: часы одних трасс за режим дня не выдаём. Заголовок не поняли –
+    # тоже: это может быть карточка трасс, а её часы – не часы подъёмников
+    if found.get("open") and kind == "day":
+        return found, "day"
     # афиша бывает того же размера и со словом «ob-havo» (17.12.2026) – карточку узнаём по парковке или по обоим языкам
-    text = "" if rows else ocr(url)
-    return None, bool(rows) or bool(re.search(r"ПАРКОВ|AVTOTUR", text, re.I)) or bool(re.search("ПОГОД", text, re.I) and re.search("HAVO", text, re.I))
+    text = "" if rows or kind else ocr(url)
+    day = rows or kind or re.search(r"ПАРКОВ|AVTOTUR", text, re.I) or (re.search("ПОГОД", text, re.I) and re.search("HAVO", text, re.I))
+    return {}, "day" if day else "other"
 
 
 def parse(text: str):
@@ -238,18 +281,21 @@ def main():
     now = dt.datetime.now(TZ)
     today = now.strftime("%Y-%m-%d")
     prev = json.load(open(OUT, encoding="utf-8")) if os.path.exists(OUT) else {}
+    # кабины, «встали на сегодня», тревога – хозяйство других шагов: меняем только своё
+    status = dict(prev)
     feed = posts(get(CHANNEL).decode("utf-8", errors="replace"))
     # вечернее катание – своим полем: пост о нём новее утренней карточки, но режим дня не меняет
     nights = (night_ride(p["text"]) for p in feed if p["time"].astimezone(TZ).strftime("%Y-%m-%d") == today)
     night = next((n for n in nights if n is not None), None)
     if night is not None:
-        prev["night"] = {**night, "date": today}
+        status["night"] = {**night, "date": today}
         if not night:
-            del prev["night"]
-        json.dump(prev, open(OUT, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+            del status["night"]
         print("вечернее катание:", night or "отменено")
     m = re.search(r"/(\d+)$", prev.get("source", ""))
     prev_id = int(m.group(1)) if m else 0
+    lifts = None  # день, за который нашёлся режим подъёмников
+    trails = None  # часы трасс с датой: бывают строкой на карточке погоды и отдельной карточкой, до или после неё
     unread = None  # сегодняшняя карточка, которую не прочитали
     for p in feed:
         if now - p["time"] > dt.timedelta(days=3):
@@ -259,46 +305,47 @@ def main():
         if int(p["id"]) < prev_id:
             break
         day = p["time"].astimezone(TZ).strftime("%Y-%m-%d")
-        found = parse(p["text"])
+        # режим есть – досматриваем только его день (вдруг там карточка трасс). Сегодняшнюю карточку не прочитали –
+        # остальные посты за сегодня смотрим, а на вчерашний не откатываемся: сайт по дате покажет, что режима ещё нет
+        if (lifts and (trails or day != lifts)) or (unread and day != today):
+            break
+        found = {} if lifts else parse(p["text"])
         if not found.get("open"):
             for u in p["images"][:2]:
-                hours, card = card_hours(u)
+                got, kind = card_hours(u)
                 # распознавание всей картинки – только не для карточки: там оно взяло бы первые попавшиеся
                 # часы, например трасс
-                got = hours or (parse(ocr(u)) if card is None else {})
-                if card and not got.get("open") and day == today:
+                if kind is None and not lifts:
+                    got = parse(ocr(u))
+                if kind == "day" and not got and not lifts and day == today:
                     unread = unread or p["id"]
-                if got:
-                    found = {**got, **found}
-                    break
-        if found.get("open") or found.get("closedToday"):
-            status = {
-                "open": found.get("open", prev.get("open", "09:00")),
-                "close": found.get("close", prev.get("close", "17:00")),
-                "closedToday": found.get("closedToday", False),
-                "date": day,
-                "source": f"https://t.me/amirsoy_resort/{p['id']}",
-                "updated": now.strftime("%Y-%m-%dT%H:%M%z"),
-            }
-            # часы трасс – со своей датой: строки «ТРАССЫ» на карточке может не быть (21.12.2026), тогда остаются прежние
-            if found.get("trails"):
-                status["trails"] = {**found["trails"], "date": day}
-            # кабины, «встали на сегодня», тревога – хозяйство других шагов, не теряем при перезаписи
-            status = {**{k: prev[k] for k in ("trails", "moving", "movingAt", "stoppedDay", "alertDay", "night") if k in prev}, **status}
-            os.makedirs(os.path.dirname(OUT), exist_ok=True)
-            json.dump(status, open(OUT, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
-            print("статус:", status)
-            return
-        # сегодняшнюю карточку не прочитали – на вчерашний пост не откатываемся: сайт по дате
-        # покажет, что режима на сегодня ещё нет
-        if unread:
-            break
-    if unread and prev.get("date") != today and prev.get("alertDay") != today:
-        prev["alertDay"] = today
-        json.dump(prev, open(OUT, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+                # карточки погоды и трасс могут прийти альбомом: смотрим обе
+                found = {**got, **found}
+        # часы трасс – со своей датой: у курорта они бывают не каждый день (21.12.2026), тогда остаются прежние
+        if found.get("trails") and not trails and day >= prev.get("trails", {}).get("date", ""):
+            trails = {**found["trails"], "date": day}
+        if not lifts and (found.get("open") or found.get("closedToday")):
+            lifts = day
+            status.update(
+                open=found.get("open", prev.get("open", "09:00")),
+                close=found.get("close", prev.get("close", "17:00")),
+                closedToday=found.get("closedToday", False),
+                date=day,
+                source=f"https://t.me/amirsoy_resort/{p['id']}",
+                updated=now.strftime("%Y-%m-%dT%H:%M%z"),
+            )
+    if trails:
+        status["trails"] = trails
+    if unread and prev.get("alertDay") != today:
+        status["alertDay"] = today
         alert(f"Сегодняшняя карточка курорта не прочиталась: https://t.me/amirsoy_resort/{unread} – "
-              f"на сайте режим за {prev.get('date', '?')}. Проверьте вырез часов в scripts/fetch-status.py.")
-    print("новее поста %s режима работы нет – файл не меняем" % prev_id, file=sys.stderr)
+              f"на сайте режим за {status.get('date', '?')}. Проверьте вырез часов в scripts/fetch-status.py.")
+    if not lifts:
+        print(f"новее поста {prev_id} режима работы нет", file=sys.stderr)
+    if status != prev:
+        os.makedirs(os.path.dirname(OUT), exist_ok=True)
+        json.dump(status, open(OUT, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+        print("статус:", status)
 
 
 if __name__ == "__main__":
