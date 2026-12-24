@@ -43,6 +43,11 @@ jobs:
         continue-on-error: true
         timeout-minutes: 3
         run: python3 scripts/precip-status.py
+      # сколько снега лежит на ветках ёлок у базы (днём): data/trees.json – сайт рисует по нему лес на карте
+      - name: Snow on trees
+        continue-on-error: true
+        timeout-minutes: 2
+        run: python3 scripts/trees-status.py
       - name: Upload to snowbro.uz
         env:
           FTP_PASSWORD: ${{ secrets.FTP_PASSWORD }}
@@ -54,4 +59,5 @@ jobs:
           if [ -f public/data/clouds.json ]; then curl -sS --ssl-reqd --retry 3 --netrc-file /tmp/netrc -T public/data/clouds.json ftp://server2.ahost.uz/clouds.json || true; fi
           if [ -f public/data/precip.json ]; then curl -sS --ssl-reqd --retry 3 --netrc-file /tmp/netrc -T public/data/precip.json ftp://server2.ahost.uz/precip.json || true; fi
           if [ -f public/data/lights.json ]; then curl -sS --ssl-reqd --retry 3 --netrc-file /tmp/netrc -T public/data/lights.json ftp://server2.ahost.uz/lights.json || true; fi
+          if [ -f public/data/trees.json ]; then curl -sS --ssl-reqd --retry 3 --netrc-file /tmp/netrc -T public/data/trees.json ftp://server2.ahost.uz/trees.json || true; fi
           rm -f /tmp/netrc
