@@ -11,10 +11,13 @@
   lifts, trails – id: { status, confirmed }; просроченный или незнакомый статус – unknown, никогда не open;
   у трассы ещё from / to – её особые часы, если курорт приписал их к статусу;
   Список «сегодня открыты» с карточки трасс (trails.list в status.json, fetch-status.py) важнее отметок страницы: те
-  не меняются неделями. Он действует только в свой день; трассы нет в списке – closed; part: upper или lower – открыта
+  не меняются неделями. Он действует только в свой день (at); трассы нет в списке – closed. Дорожек Oscar Lane на карточке
+  с 25.12.2026 нет вовсе – тогда у них отметка страницы; part: upper или lower – открыта
   одна часть, до промежуточной станции или от неё. Отметку на странице поменяли позже карточки – верим странице;
   seasonDay – последний день, когда трассы работали (открыта хоть одна или на карточке есть строка «ТРАССЫ»):
-  по нему сайт понимает, идёт ли сезон катания, – один закрытый из-за погоды день сезон не прекращает.
+  по нему сайт понимает, идёт ли сезон катания, – один закрытый из-за погоды день сезон не прекращает. С мая по
+  октябрь не сдвигается: летом «открыта» – это для велосипедов;
+  other – трассы, которых мы не знаем (летом – велосипедные): название и статус, их показывает бот чата.
 Страница не прочиталась или разметка поменялась – прежние данные остаются; если им уже полдня, задание краснеет
 (раз в день, письмо владельцу от GitHub).
 Запуск: python3 scripts/slopes-status.py
@@ -41,6 +44,10 @@ TRAILS = {"papa": "papa", "charlie": "charlie", "bravo": "bravo", "alfa": "alfa"
           "oscar lane a": "oscar-a", "oscar lane b": "oscar-b", "oscar lane c": "oscar-c", "oscar lane d": "oscar-d", "учебный склон": "training"}
 
 
+# месяцы, когда катаются на лыжах
+SNOW_MONTHS = {11, 12, 1, 2, 3, 4}
+
+
 def name_of(raw: str) -> str:
     s = html.unescape(re.sub(r"<[^>]+>", "", raw)).lower()
     q = re.search(r"[«\"“](.+?)[»\"”]", s)
@@ -62,7 +69,7 @@ def stamp(s: str | None):
 
 def parse(page: str, now: dt.datetime) -> dict:
     until = valid_until(page)
-    out = {"lifts": {}, "trails": {}}
+    out = {"lifts": {}, "trails": {}, "other": []}
     for row in re.findall(r"<tr\b.*?</tr>", page, re.S):
         title = re.search(r"<h3[^>]*>(.*?)</h3>", row, re.S)
         badge = re.search(r'data-operational-status="([^"]*)"', row)
@@ -70,13 +77,16 @@ def parse(page: str, now: dt.datetime) -> dict:
             continue
         name = name_of(title.group(1))
         kind, key = ("lifts", LIFTS[name]) if name in LIFTS else ("trails", TRAILS.get(name))
-        if not key:
-            print(f"новое название на странице: {name!r} – добавьте в scripts/slopes-status.py и на сайт", file=sys.stderr)
-            continue
         seen = re.search(r'<time dateTime="([^"]+)"', row, re.I)
         at = seen.group(1) if seen else None
         end = stamp(until.get(at))
         status = badge.group(1) if badge.group(1) in KNOWN and end and end > now else "unknown"
+        if not key:
+            print(f"новое название на странице: {name!r} – добавьте в scripts/slopes-status.py и на сайт", file=sys.stderr)
+            # у трасс есть колонка сложности, у подъёмников – нет
+            if "Сложность" in row:
+                out["other"].append({"name": " ".join(html.unescape(re.sub(r"<[^>]+>", "", title.group(1))).split())[:40], "status": status})
+            continue
         item = {"status": status}
         seen_at = stamp(at) and stamp(at).astimezone(TZ)
         if seen_at:
@@ -112,13 +122,14 @@ def window(row: str, status: str) -> dict:
 def with_card(trails: dict, card: dict, now: dt.datetime) -> dict:
     """Отметки трасс с учётом сегодняшней карточки «Сегодня открыты»."""
     names, at = card.get("list"), stamp(card.get("at"))
-    if not names or not at or card.get("date") != now.strftime("%Y-%m-%d"):
+    if not names or not at or at.astimezone(TZ).date() != now.date():
         return trails
+    lanes = any(k.startswith("oscar-") for k in names)
     out = {}
     for key in sorted({*TRAILS.values()}):
         page = trails.get(key, {})
         seen = stamp(page.get("confirmed"))
-        if seen and seen > at:
+        if page and (seen and seen > at or key.startswith("oscar-") and not lanes):
             out[key] = page
             continue
         part = names.get(key)
@@ -159,9 +170,11 @@ def main():
         fail(prev, now, "На странице курорта не нашлись трассы или подъёмники – поменялась разметка?")
     card = load("status.json").get("trails") or {}
     got["trails"] = with_card(got["trails"], card, now)
-    days = [prev.get("seasonDay"), card.get("date")]
-    if any(t["status"] == "open" for t in got["trails"].values()):
-        days.append(now.strftime("%Y-%m-%d"))
+    days = [prev.get("seasonDay")]
+    if now.month in SNOW_MONTHS:
+        days.append(card.get("date"))
+        if any(t["status"] == "open" for t in got["trails"].values()):
+            days.append(now.strftime("%Y-%m-%d"))
     out = {"checked": now.strftime("%Y-%m-%dT%H:%M%z"), "seasonDay": max((d for d in days if d), default=None), **got}
     save(out)
     print(json.dumps(out, ensure_ascii=False))

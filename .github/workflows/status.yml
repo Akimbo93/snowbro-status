@@ -6,8 +6,9 @@
 # 2. Ходят ли кабины гондолы Prima – по камере на верхней станции: после закрытия они ещё какое-то
 #    время спускают людей (28.11 ходили до 18:02 при закрытии в 17:30).
 # 3. Какие трассы и подъёмники открыты и идёт ли сезон – со страницы курорта amirsoy.com/ru/lifts-slopes.
+# 4. Цены ски-пассов, байк-пассов и парковки – со страницы amirsoy.com/ru/skipass, раз в 6 часов.
 #
-# Результат – data/status.json и data/slopes.json прямо на хостинге (FTPS, аккаунт status@snowbro.uz видит только
+# Результат – data/status.json, data/slopes.json и data/prices.json прямо на хостинге (FTPS, аккаунт status@snowbro.uz видит только
 # папку public_html/data). Сайт перечитывает их раз в 5 минут. Заливаем, только когда что-то
 # поменялось или пока кабины едут (сайту нужна свежая отметка времени).
 name: Status
@@ -36,7 +37,7 @@ jobs:
       - name: Previous status from the site
         id: prev
         run: |
-          for f in status slopes; do
+          for f in status slopes prices; do
             ok=
             for i in 1 2 3; do
               code=$(curl -sS --max-time 20 -o /tmp/$f.json -w '%{http_code}' "https://snowbro.uz/data/$f.json?t=$(date +%s)") || code=000
@@ -72,6 +73,12 @@ jobs:
           ALERT_FILE: /tmp/slopes-alert.txt
         run: python3 scripts/slopes-status.py || echo "страница не прочиталась – оставляем прежние трассы"
 
+      - name: Ski pass and parking prices from the resort page
+        if: steps.prev.outputs.ok
+        env:
+          ALERT_FILE: /tmp/prices-alert.txt
+        run: python3 scripts/prices-status.py || echo "цены не прочитались – оставляем прежние"
+
       - name: Are the gondola cabins moving
         if: steps.prev.outputs.ok
         run: python3 scripts/gondola-status.py || echo "камера не ответила"
@@ -81,14 +88,14 @@ jobs:
         env:
           FTP_PASSWORD: ${{ secrets.FTP_PASSWORD }}
         run: |
-          # время проверок меняется каждый раз – его не считаем изменением; трассы раз в 2 часа заливаем и без
-          # изменений: старше суток сайт им не верит
+          # время проверок меняется каждый раз – его не считаем изменением; трассы и цены раз в 2 часа заливаем и без
+          # изменений: старым данным сайт и бот чата не верят
           changed=$(python3 - <<'EOF'
           import datetime as dt, json, os
           def load(path):
               return json.load(open(path, encoding="utf-8")) if os.path.exists(path) else {}
           strip = lambda d: {k: v for k, v in d.items() if k not in ("updated", "movingAt", "checked")}
-          for name in ("status.json", "slopes.json"):
+          for name in ("status.json", "slopes.json", "prices.json"):
               a, b = load("/tmp/prev/" + name), load("public/data/" + name)
               when = [dt.datetime.fromisoformat(x["checked"]) for x in (a, b) if x.get("checked")]
               old = len(when) == 2 and when[1] - when[0] > dt.timedelta(hours=2)
@@ -97,7 +104,7 @@ jobs:
           EOF
           )
           echo "изменилось: ${changed:-ничего}"
-          cat public/data/status.json public/data/slopes.json || true
+          cat public/data/status.json public/data/slopes.json public/data/prices.json || true
           [ -n "$changed" ] || exit 0
           umask 077
           printf 'machine server2.ahost.uz login status@snowbro.uz password %s\n' "$FTP_PASSWORD" > /tmp/netrc
@@ -111,7 +118,7 @@ jobs:
       - name: Alert if the card or the page was not read
         run: |
           bad=0
-          for f in /tmp/status-alert.txt /tmp/slopes-alert.txt; do
+          for f in /tmp/status-alert.txt /tmp/slopes-alert.txt /tmp/prices-alert.txt; do
             [ -f "$f" ] || continue
             echo "::error title=Данные курорта не прочитались::$(cat "$f")"; bad=1
           done
