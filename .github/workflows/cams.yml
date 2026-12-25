@@ -1,5 +1,5 @@
 # расписание перерегистрировано 2026-11-29: после создания репозитория GitHub его не запускал
-# Какие камеры сейчас в эфире – раз в 10 минут, круглые сутки. Лёгкая проверка (без установки программ),
+# Какие камеры сейчас в эфире – раз в 10 минут, круглые сутки. Слушаем само видео,
 # результат – data/cams.json на snowbro.uz (FTPS, аккаунт status@snowbro.uz – только public_html/data).
 # Сайт показывает по нему лампочки и «в эфире N из M»; если файл старый – проверяет камеры сам.
 name: Cameras
@@ -22,6 +22,10 @@ jobs:
     timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
+      # не установился – камеры «unknown», сайт проверит их сам
+      - name: WebSocket client
+        continue-on-error: true
+        run: pip install -q websocket-client
       - name: Check cameras
         run: python3 scripts/cams-status.py
       # ffmpeg для кадров камер – готовый из pip (на сервере GitHub его нет), быстрее apt; numpy – для снега по камерам

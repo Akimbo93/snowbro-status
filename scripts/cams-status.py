@@ -8,13 +8,14 @@ status 1 – поток включён, плеер его показывает; 
 (29.11 «Нижнее плато» показывало видео, а HLS отдавал пустой ответ) – ложное «выключена».
 Сайт читает этот файл, а если он старый – спрашивает ipeye сам тем же запросом.
 
-Но status 1 – ещё не эфир: упавшую камеру ipeye продолжает отдавать «в эфире», крутя по кругу последние секунды
-записи (12.12.2026 вершина с 16:49 до ночи). Поэтому у включённой камеры смотрим и HLS: список кусков застыл –
-"offline" (hls.stalled). Пустой HLS – не повод: у живой камеры он бывает пустым.
+Но status 1 – ещё не эфир: упавшую камеру ipeye продолжает отдавать «в эфире» и показывает старый кадр. Поэтому у
+включённой камеры слушаем само видео – WebSocket, как плеер сайта: живая шлёт куски (moof) без остановки, упавшая –
+только заголовок. Проверено 25.12.2026 на 36 чужих открытых камерах ipeye: все живые прислали первый кусок за
+0,6–8,3 с, упавшие – ни одного. По HLS (как было с 12.12) судить нельзя: у «Базы» и «Парковки» он пустой, и 25.12 они
+полдня стояли «в эфире», хотя все четыре камеры упали утром. Пустым он бывает и у живых.
 
-Ещё – в каком формате камера передаёт видео (hevc: { devId: true/false }): H.265 в MPEG-TS iPhone
-в браузере не показывает, сайт тогда даёт последний кадр. Узнаём по первому кусочку HLS-потока: в таблице
-потоков MPEG-TS тип 0x24 – H.265, 0x1B – H.264. Перейдёт камера на H.264 – на iPhone само появится видео.
+Ещё – в каком формате камера передаёт видео (hevc: { devId: true/false }): H.265 iPhone в браузере не показывает,
+сайт тогда идёт обходным путём. Кодек – в первом сообщении WebSocket (hev1 – H.265), он приходит и у упавшей камеры.
 
 Камеры Бельдерсоя (с 23.12.2026) идут через ipcamlive: своя проверка (ipcam_state), ключ – имя камеры там (alias).
 """
@@ -24,8 +25,7 @@ import os
 import re
 import time
 import urllib.request
-
-from hls import segments, stalled
+from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(os.path.dirname(HERE), "public", "data", "cams.json")
@@ -43,70 +43,66 @@ IPCAM = {
     "6b2894a787b23": "Бельдерсой, трасса",
     "6b28933546f12": "Бельдерсой, верхняя станция",
 }
+WAIT = 15    # с: столько ждём первый кусок видео
+STEADY = 3   # с: столько видео должно идти подряд – пачка старых кусков за один миг не в счёт
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36"}
 
 
-def get(url: str, timeout: float, limit: int | None = None) -> bytes:
+def get(url: str, timeout: float) -> bytes:
     with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=timeout) as r:
-        return r.read(limit) if limit else r.read()
+        return r.read()
 
 
-def ts_video_type(data: bytes) -> int | None:
-    """Тип видеопотока из таблиц PAT/PMT в начале кусочка MPEG-TS."""
-    pmt_pid = None
-    for i in range(0, len(data) - 188 + 1, 188):
-        pkt = data[i : i + 188]
-        if pkt[0] != 0x47 or not pkt[1] & 0x40:  # нет синхробайта или это не начало таблицы
-            continue
-        pid = ((pkt[1] & 0x1F) << 8) | pkt[2]
-        off = 5 + pkt[4] if pkt[3] & 0x20 else 4  # после поля адаптации, если оно есть
-        off += 1 + pkt[off]  # pointer field
-        if pid == 0 and pkt[off] == 0x00:  # PAT: первая программа – адрес PMT
-            pmt_pid = ((pkt[off + 10] & 0x1F) << 8) | pkt[off + 11]
-        elif pmt_pid is not None and pid == pmt_pid and pkt[off] == 0x02:  # PMT: список потоков
-            length = ((pkt[off + 1] & 0x0F) << 8) | pkt[off + 2]
-            info = ((pkt[off + 10] & 0x0F) << 8) | pkt[off + 11]
-            j, end = off + 12 + info, min(len(pkt), off + 3 + length - 4)
-            while j + 5 <= end:
-                kind = pkt[j]
-                if kind in (0x1B, 0x24):
-                    return kind
-                j += 5 + (((pkt[j + 3] & 0x0F) << 8) | pkt[j + 4])
-    return None
+def listen(server: str, dev: str) -> tuple[bool | None, str]:
+    """(идёт ли видео, кодек). None – до сервера не достучались: о камере это ничего не говорит."""
+    import websocket  # websocket-client; не установился – исключение, камера «unknown»
 
-
-def probe(server: str, dev: str) -> tuple[bool, bool | None]:
-    """(застыл ли поток, формат: True – H.265, False – H.264, None – не узнали)."""
+    codec, first = "", 0.0
+    # без Origin сервер закрывает соединение
+    ws = websocket.create_connection(f"wss://{server}/ws/mp4/live?name={dev}", timeout=10, origin="https://snowbro.uz", header=UA)
     try:
-        base = f"https://{server}/api/v1/stream/{dev}/hls/"
-        get30 = lambda u: get(u, 30)  # noqa: E731
-        names = segments(base, get30)
-        if not names:
-            return False, None
-        if stalled(base, get30, names):
-            return True, None
-        kind = ts_video_type(get(base + names[0], 30, 188 * 400))
-        return False, None if kind is None else kind == 0x24
-    except Exception as e:  # noqa: BLE001 – поток не ответил: статус остаётся по stream_info
-        print(dev[:8], "HLS не проверили:", e)
-        return False, None
+        end = time.monotonic() + WAIT
+        while (now := time.monotonic()) < end:
+            ws.settimeout(end - now)
+            try:
+                data = ws.recv()
+            except websocket.WebSocketTimeoutException:
+                break
+            except websocket.WebSocketException:  # сервер закрыл соединение: заголовок был – видео нет
+                break
+            if not isinstance(data, bytes) or not data:
+                continue
+            if data[0] == 6:
+                codec = data[1:].decode("ascii", "replace")
+            elif b"moof" in data[:4096]:
+                first = first or time.monotonic()
+                end = first + STEADY + 5  # видео пошло – дальше ждём только, что оно не кончится
+                if time.monotonic() - first >= STEADY:
+                    return True, codec
+    finally:
+        ws.close()
+    return (False if codec else None), codec
 
 
-def state(dev: str) -> str:
+def state(dev: str) -> tuple[str, bool | None]:
+    """(эфир, формат: True – H.265, False – H.264, None – не узнали)."""
     try:
-        req = urllib.request.Request(f"https://ipeye.ru/webs/stream_info.php?devid={dev}", headers=UA)
-        with urllib.request.urlopen(req, timeout=20) as r:
-            info = json.loads(r.read().decode("utf-8", errors="replace"))
-        if info.get("status") == 1:
-            SERVER[dev] = info.get("server", "")
-            return "online"
+        info = json.loads(get(f"https://ipeye.ru/webs/stream_info.php?devid={dev}", 20).decode("utf-8", errors="replace"))
         if info.get("status") == 0:
             print(dev[:8], "выключена:", info.get("message", ""))
-            return "offline"
-        return "unknown"
-    except Exception as e:  # noqa: BLE001 – любая сетевая ошибка: статус неизвестен
+            return "offline", None
+        if info.get("status") != 1 or not info.get("server"):
+            return "unknown", None
+        live, codec = listen(info["server"], dev)
+        if not live:  # поток включается по запросу – второй раз, прежде чем писать «выключена»
+            again, codec2 = listen(info["server"], dev)
+            live, codec = (live if again is None else again), codec or codec2
+        hevc = codec.startswith(("hev1", "hvc1")) if codec else None
+        print(dev[:8], "видео:", {True: "идёт", False: "только заголовок", None: "нет ответа"}[live], codec)
+        return {True: "online", False: "offline", None: "unknown"}[live], hevc
+    except Exception as e:  # noqa: BLE001 – любая сетевая ошибка: статус неизвестен, сайт проверит сам
         print(dev[:8], "ошибка:", e)
-        return "unknown"
+        return "unknown", None
 
 
 def ipcam_state(alias: str) -> str:
@@ -129,22 +125,14 @@ def ipcam_state(alias: str) -> str:
         return "unknown"
 
 
-SERVER: dict[str, str] = {}
-
-
 def main():
-    cams = {dev: state(dev) for dev in CAMS}
-    hevc = {}
-    for dev, st in list(cams.items()):
-        frozen, h = probe(SERVER[dev], dev) if st == "online" and SERVER.get(dev) else (False, None)
-        if frozen:
-            cams[dev] = st = "offline"
-        if h is not None:
-            hevc[dev] = h
-        print(f"{CAMS[dev]}: {st}" + (" (поток застыл)" if frozen else "") + ("" if h is None else f", {'H.265' if h else 'H.264'}"))
-    for alias, name in IPCAM.items():
-        cams[alias] = ipcam_state(alias)
-        print(f"{name}: {cams[alias]}")
+    with ThreadPoolExecutor() as pool:
+        ours = dict(zip(CAMS, pool.map(state, CAMS)))
+        theirs = dict(zip(IPCAM, pool.map(ipcam_state, IPCAM)))
+    cams = {dev: st for dev, (st, _) in ours.items()} | theirs
+    hevc = {dev: h for dev, (_, h) in ours.items() if h is not None}
+    for dev, name in (CAMS | IPCAM).items():
+        print(f"{name}: {cams[dev]}" + (f", {'H.265' if hevc[dev] else 'H.264'}" if dev in hevc else ""))
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
     with open(OUT, "w", encoding="utf-8") as f:
         json.dump({"updated": dt.datetime.now(TZ).strftime("%Y-%m-%dT%H:%M%z"), "cams": cams, "hevc": hevc}, f, ensure_ascii=False, indent=2)

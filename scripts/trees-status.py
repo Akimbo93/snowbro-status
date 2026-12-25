@@ -15,7 +15,7 @@
 
 Результат: public/data/trees.json – { updated, at, white, cams: { b, p }, log }: white – 0 (голые) … 1 (ветки полны снега), медиана
 трёх последних замеров, at – когда мерили (ночью остаётся последний дневной); log – 14 дней. Историю берём из
-прошлого файла на сайте, мимо кэша хостинга. Нужны ffmpeg и numpy (см. cams.yml).
+прошлого файла на сайте, мимо кэша хостинга. Нужны ffmpeg и numpy (см. cams.yml), запускать после cams-status.py.
 Запуск: python3 scripts/trees-status.py; проверить на своём кадре: python3 scripts/trees-status.py b кадр.jpg
 """
 import datetime as dt
@@ -33,6 +33,7 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(os.path.dirname(HERE), "public", "data", "trees.json")
+CAMS = os.path.join(os.path.dirname(OUT), "cams.json")
 PREV = "https://snowbro.uz/data/trees.json"
 TZ = dt.timezone(dt.timedelta(hours=5))  # Ташкент
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36",
@@ -95,10 +96,13 @@ def main():
     log, was = prev.get("log", []), prev.get("cams", {})
     out = {"updated": stamp, "at": prev.get("at"), "white": prev.get("white"), "cams": was}
     if FROM <= now.hour * 60 + now.minute <= TO:
+        # кто в эфире – из того же запуска (cams-status.py): у упавшей камеры ipeye отдаёт утренний кадр как свежий
+        with open(CAMS, encoding="utf-8") as f:
+            on_air = json.load(f)["cams"]
         cams, seen = {}, {}
         for key, (name, dev, trees) in TREES.items():
             try:
-                if json.loads(get(f"https://ipeye.ru/webs/stream_info.php?devid={dev}")).get("status") != 1:
+                if on_air.get(dev) != "online":
                     raise RuntimeError("не в эфире")
                 jpg = get(f"https://api.ipeye.ru/v1/stream/poster/1/{dev}/pre.jpg")
                 sha = hashlib.sha1(jpg).hexdigest()[:12]
