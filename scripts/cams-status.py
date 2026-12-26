@@ -14,6 +14,10 @@ status 1 – поток включён, плеер его показывает; 
 0,6–8,3 с; от упавших – ни одного. По HLS (как было с 12.12) судить нельзя: у «Базы» и «Парковки» он пустой, и 25.12 они
 полдня стояли «в эфире», хотя все четыре камеры упали утром. Пустым он бывает и у живых.
 
+Камера лежит долго – сервер забывает и заголовок: принимает соединение, молчит ~5 с и сам его закрывает (код 1000).
+Дважды подряд так – тоже «выключена» (26.12.2026 «Парковка» три часа стояла «unknown» с серой лампочкой). Проверено на
+40 чужих камерах, каждая дважды: у 25 живых так не было ни разу, у 12 таких нет и HLS. Обрыв связи – по-прежнему «unknown».
+
 Ещё – в каком формате камера передаёт видео (hevc: { devId: true/false }): H.265 iPhone в браузере не показывает,
 сайт тогда идёт обходным путём. Кодек – в первом сообщении WebSocket (hev1 – H.265), он приходит и у упавшей камеры.
 
@@ -54,10 +58,13 @@ def get(url: str, timeout: float) -> bytes:
 
 
 def listen(server: str, dev: str) -> tuple[bool | None, str]:
-    """(идёт ли видео, кодек). None – до сервера не достучались: о камере это ничего не говорит."""
+    """
+    (идёт ли видео, кодек). None – до сервера не достучались: о камере это ничего не говорит.
+    False без кодека – сервер сам закрыл соединение, ничего не прислав: потока у него нет.
+    """
     import websocket  # websocket-client; не установился – исключение, камера «unknown»
 
-    codec, first = "", 0.0
+    codec, first, closed = "", 0.0, False
     # без Origin сервер закрывает соединение
     ws = websocket.create_connection(f"wss://{server}/ws/mp4/live?name={dev}", timeout=10, origin="https://snowbro.uz", header=UA)
     try:
@@ -65,12 +72,15 @@ def listen(server: str, dev: str) -> tuple[bool | None, str]:
         while (now := time.monotonic()) < end:
             ws.settimeout(end - now)
             try:
-                data = ws.recv()
+                op, data = ws.recv_data()
             except websocket.WebSocketTimeoutException:
                 break
             except websocket.WebSocketException:  # сервер закрыл соединение: заголовок был – видео нет
                 break
-            if not isinstance(data, bytes) or not data:
+            if op == websocket.ABNF.OPCODE_CLOSE:
+                closed = data[:2] == (1000).to_bytes(2, "big")  # закрыл штатно, а не упал
+                break
+            if op != websocket.ABNF.OPCODE_BINARY or not data:
                 continue
             if data[0] == 6:
                 codec = data[1:].decode("ascii", "replace")
@@ -81,7 +91,7 @@ def listen(server: str, dev: str) -> tuple[bool | None, str]:
                     return True, codec
     finally:
         ws.close()
-    return (False if codec else None), codec
+    return (False if codec or closed else None), codec
 
 
 def state(dev: str) -> tuple[str, bool | None]:
@@ -96,9 +106,11 @@ def state(dev: str) -> tuple[str, bool | None]:
         live, codec = listen(info["server"], dev)
         if not live:  # поток включается по запросу – второй раз, прежде чем писать «выключена»
             again, codec2 = listen(info["server"], dev)
-            live, codec = (live if again is None else again), codec or codec2
+            codec = codec or codec2
+            # заголовок пришёл хоть раз – сервер камеру знает, видео нет; закрывал молча – верим, только если оба раза
+            live = True if again else False if codec or live is again is False else None
         hevc = codec.startswith(("hev1", "hvc1")) if codec else None
-        print(dev[:8], "видео:", {True: "идёт", False: "только заголовок", None: "нет ответа"}[live], codec)
+        print(dev[:8], "видео:", {True: "идёт", False: "только заголовок" if codec else "сервер закрыл соединение", None: "нет ответа"}[live], codec)
         return {True: "online", False: "offline", None: "unknown"}[live], hevc
     except Exception as e:  # noqa: BLE001 – любая сетевая ошибка: статус неизвестен, сайт проверит сам
         print(dev[:8], "ошибка:", e)
