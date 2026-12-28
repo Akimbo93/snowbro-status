@@ -1,0 +1,27 @@
+# Чтение карточек курорта – на прошлых постах канала (scripts/test-cards.py). На сайт ничего не заливает.
+name: Test
+
+on:
+  push:
+    paths: [scripts/fetch-status.py, scripts/test-cards.py, .github/workflows/test.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cards:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      OMP_THREAD_LIMIT: 1 # карточки читаем параллельно, каждую – в один поток
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install OCR and ffmpeg
+        run: |
+          for i in 1 2 3; do
+            sudo apt-get update -qq -o Acquire::Retries=3 && sudo apt-get install -y -qq tesseract-ocr tesseract-ocr-rus ffmpeg && exit 0
+            echo "попытка $i не удалась, ждём"; sleep 20
+          done
+          exit 1
+      - run: python3 scripts/test-cards.py
