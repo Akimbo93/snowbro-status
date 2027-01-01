@@ -18,7 +18,8 @@
   по нему сайт понимает, идёт ли сезон катания, – один закрытый из-за погоды день сезон не прекращает. С мая по
   октябрь не сдвигается: летом «открыта» – это для велосипедов;
   other – трассы, которых мы не знаем (летом – велосипедные): название и статус, их показывает бот чата.
-Страница не прочиталась или разметка поменялась – прежние данные остаются; если им уже полдня, задание краснеет
+Страница не прочиталась или разметка поменялась – прежние данные остаются (список с сегодняшней карточки всё равно
+учитываем); если им уже полдня, задание краснеет
 (раз в день, письмо владельцу от GitHub).
 Запуск: python3 scripts/slopes-status.py
 """
@@ -147,8 +148,29 @@ def save(data: dict):
         json.dump(data, f, ensure_ascii=False, indent=1)
 
 
-def fail(prev: dict, now: dt.datetime, msg: str):
-    """Разовый сбой пропускаем. Данные старше полудня – тревога, одна в день (сутки – и сайт им уже не верит)."""
+def season_day(prev: dict, card: dict, trails: dict, now: dt.datetime) -> str | None:
+    """Последний день, когда трассы работали: прежний, день часов с карточки или сегодня, если что-то открыто."""
+    days = [prev.get("seasonDay")]
+    if now.month in SNOW_MONTHS:
+        days.append(card.get("date"))
+        if any(t["status"] == "open" for t in trails.values()):
+            days.append(now.strftime("%Y-%m-%d"))
+    return max((d for d in days if d), default=None)
+
+
+def fail(prev: dict, card: dict, now: dt.datetime, msg: str):
+    """Страница не прочиталась. Сегодняшний список с карточки от неё не зависит – его кладём всё равно: утром сайт курорта
+    часто не отвечает (31.12.2026, 01.01.2027), и карточка, прочитанная в такой запуск, до сайта не дошла бы.
+
+    checked не трогаем: это время проверки страницы, по нему ждёт тревога. Разовый сбой пропускаем, данные старше
+    полудня – тревога, одна в день (сутки – и сайт им уже не верит).
+    """
+    if prev.get("trails"):
+        trails = with_card(prev["trails"], card, now)
+        if trails != prev["trails"]:
+            prev = {**prev, "seasonDay": season_day(prev, card, trails, now), "trails": trails}
+            save(prev)
+            print("страница не прочиталась, трассы – с карточки:", json.dumps(trails, ensure_ascii=False))
     last, today = stamp(prev.get("checked")), now.strftime("%Y-%m-%d")
     if (not last or now - last > dt.timedelta(hours=12)) and prev.get("alertDay") != today:
         save({**prev, "alertDay": today})
@@ -161,21 +183,16 @@ def main():
     sys.stdout.reconfigure(encoding="utf-8")
     now = dt.datetime.now(TZ)
     prev = load("slopes.json")
+    card = load("status.json").get("trails") or {}
     r = subprocess.run(["curl", "-sS", "-L", "--fail", "--compressed", "--max-time", "40", "--retry", "2", "-A", "Mozilla/5.0 (compatible; snowbro-status)", URL],
                        capture_output=True)
     if r.returncode:
-        fail(prev, now, "Страница трасс курорта не открылась: " + r.stderr.decode(errors="replace").strip())
+        fail(prev, card, now, "Страница трасс курорта не открылась: " + r.stderr.decode(errors="replace").strip())
     got = parse(r.stdout.decode("utf-8", errors="replace"), now)
     if not got["trails"] or not got["lifts"]:
-        fail(prev, now, "На странице курорта не нашлись трассы или подъёмники – поменялась разметка?")
-    card = load("status.json").get("trails") or {}
+        fail(prev, card, now, "На странице курорта не нашлись трассы или подъёмники – поменялась разметка?")
     got["trails"] = with_card(got["trails"], card, now)
-    days = [prev.get("seasonDay")]
-    if now.month in SNOW_MONTHS:
-        days.append(card.get("date"))
-        if any(t["status"] == "open" for t in got["trails"].values()):
-            days.append(now.strftime("%Y-%m-%d"))
-    out = {"checked": now.strftime("%Y-%m-%dT%H:%M%z"), "seasonDay": max((d for d in days if d), default=None), **got}
+    out = {"checked": now.strftime("%Y-%m-%dT%H:%M%z"), "seasonDay": season_day(prev, card, got["trails"], now), **got}
     save(out)
     print(json.dumps(out, ensure_ascii=False))
 
